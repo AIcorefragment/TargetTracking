@@ -1,0 +1,48 @@
+# ---------------- 构建产物 ----------------
+build/
+out/
+x64/
+Debug/
+Release/
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.idb
+
+# ---------------- IDE ----------------
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# ---------------- 运行产物 ----------------
+snap_*.jpg
+snap_*.png
+runs/
+*.csv
+
+# ---------------- 媒体素材（体积大，不入库）----------------
+assets/*.mp4
+assets/*.avi
+assets/*.mov
+assets/*.mkv
+
+# 例外：自带的示例素材，小体积，全组都能用来验证
+!assets/README.md
+!assets/person.mp4
+!assets/ref_person.png
+
+# ---------------- 其他 ----------------
+*.log
+Thumbs.db
+desktop.ini

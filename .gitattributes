@@ -1,0 +1,21 @@
+# 统一换行符：避免 Windows / 别人电脑上文件"整份都被改过"
+* text=auto
+
+# 批处理必须是 CRLF，否则 cmd 会把命令行切坏（本项目踩过）
+*.bat          text eol=crlf
+*.cmd          text eol=crlf
+
+# 源码与文档统一 LF
+*.cpp          text eol=lf
+*.h            text eol=lf
+*.md           text eol=lf
+*.txt          text eol=lf
+CMakeLists.txt text eol=lf
+
+# 二进制
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.mp4  binary
+*.avi  binary
+*.docx binary
