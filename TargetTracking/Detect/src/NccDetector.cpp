@@ -5,16 +5,21 @@ using namespace tt;
 
 void NccDetector::setTemplate(const Image& templ) {
 	templ_ = templ;
+	width_ = templ_.width;
+	height_ = templ_.height;
+
 	tMean_ = 0;tDevSq_ = 0;
-	for (int i = 0;i < width_;i++) {
-		for (int j = 0;j < height_;j++) {
-			tMean_ += templ_.at(i, j);
+	for (int y = 0;y < height_;y++) {
+		for (int x = 0;x < width_;x++) {
+			tMean_ += templ_.at(x, y);
 		}
 	}
 	tMean_ /= width_ * height_;
-	for (int i = 0;i < width_;i++) {
-		for (int j = 0;j < height_;j++) {
-			tDevSq_ += pow((templ_.at(i,j)), 2);
+	double d = 0;
+	for (int y = 0;y < height_;y++) {
+		for (int x = 0;x < width_;x++) {
+			d = templ_.at(x, y) - tMean_;
+			tDevSq_ += d*d;
 		}
 	}
 }

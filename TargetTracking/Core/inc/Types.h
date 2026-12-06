@@ -7,7 +7,7 @@ namespace tt {
 		int width = 0;
 		int height = 0;
 		std::vector<unsigned char> data;
-		const unsigned char at(int x, int y) { return data[(size_t)y * (size_t)width + x]; }
+		unsigned char at(int x, int y) const { return data[(size_t)y * (size_t)width + x]; }
 	};
 
 	struct Rect {

@@ -22,12 +22,14 @@
     <ClInclude Include="App\inc\Pipeline.h" />
     <ClInclude Include="Core\inc\Types.h" />
     <ClInclude Include="Detect\inc\Detector.h" />
+    <ClInclude Include="Detect\inc\NccDetector.h" />
     <ClInclude Include="Detect\inc\StubDetector.h" />
     <ClInclude Include="Track\inc\StubTracker.h" />
     <ClInclude Include="Track\inc\Tracker.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp" />
+    <ClCompile Include="Detect\src\NccDetector.cpp" />
     <ClCompile Include="Detect\src\StubDetector.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Track\src\StubTracker.cpp" />
@@ -73,7 +75,7 @@
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" />
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" />
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <QtInstall>Qt 6.12.1 MSVC2022 x64</QtInstall>
+    <QtInstall>Qt 6.12 MSVC2022 x64</QtInstall>
     <QtModules>core;gui;widgets;</QtModules>
   </PropertyGroup>
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
