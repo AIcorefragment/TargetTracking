@@ -1,0 +1,477 @@
+<FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" FontFamily="Segoe UI" FontSize="12">
+  <FlowDocument.Tag><![CDATA[{
+  "timestamp": "2026-12-06 17:11:47",
+  "files": {
+    "D:\\SEU_learn\\程序设计\\2026-2027秋季学期\\TargetTracking\\TargetTracking\\TargetTracking\\TargetTracking.vcxproj": {
+      "before": "7VnbbuM2EN3nAv2EAoaQwvFDLMe5bHYja7Frp6lR54J1Li8GAloa22okUSCpXNrtf/ZzOpRIynLsbLJpk02aPAQQOTMcHc2cGY7//unNG+fDVRRWLoDxgMYta7XesCoQe9QP4nHLSsVoZcv64P74g3PI6O/giUoHRiQNxRFhYxC8ZX1Kg9C3KmglxqeJEMl72+beBCLC61HgMcrpSNQ9Gtk+XEBIE2B2xIdSzW42GmsWWq9UnK6AaJfRNKn0yBDClqUObNN4FIxTRgQ6yHNhFJ+3W+nGXpj60LI6MEzHX06DeK2pNVCnZMrNZBy7vChdkX/OYUjEiLLIzYw4tnnOJXAhx2Oe+lec+wwhEA5fcU9JPYWDOXpXm+sPxQ5N/CfI3ebanXG7p3OObSJ0JmCzRxleoYq/Ig7blMEgiL3B0XUCvD6xKnauPGsMownzQlyXMmA3pEMSFjF/0lZBd5Knq7u6VW849o1lFaK/wfUlZX4ewVLTsfWSklDmdtPAd/9c2/T94UZja2X9rddcWfe3yMq7d2R9BfzmJiGwCW9h6y8T95mOMvOZUrFPIuAJ8cDNmeGIEe8cOcSxy7tKBbPKp5c8l9W5ZV6rIV/rVhFpJvOlQE19lSihTFTUm7WspeWTtuKqQyImtcGeoaR2ktQVm9UTxJ+br4Pahd0KprgfSPZpWdWl5VLC174sLWvva9VWqzpFPFVLM1lJRedUmY1kfLgfkyQMvIzoZtI+21bQHXPITukFQ0ZYANwVLAXHvrmuFLSDR5SGHIR7sbq+UaSlXlXC7QnBLyeA9VHyOA6wEqDt0upC7L8dthIlPh5wI8yufw250wkNASEYMxIdJCKIgj+yT6k+z8LtJwXeUP3jgf5yohUryOPB9lJitXs/gi4Tc65cKpI7VwJi2bwiYQksOKpcYrnODspkp0tDSbmPbAd+Tsl309Ac158Atr/WtxcH3TXcxAOJnMmi2QnYbLmaqjb1FMV03ZoqUXAVcMGXsVLd2061ZkpWj3okxHrUIYLo+mHK452gfQhQM+XgFSpzAVrQcGRM9ArTYph0RL08oHSelXhNpv4ekXdvk7Ty9oLdbhBnrWwuPUUb9+tsdai1wzaNkiAEtYBN+SlhMdJwT9713ez/Gvby04t5w4Oi/U6vPQHvXHVI5tEIHDJA/veAc8oK37l72t1fa26fdXY+He9un7UP9vsHvZ3tn5cXyNfkTWG+JXOU7NHxuk9iD/aw5VUuza4a8R6JxykZQ1+Q2Cd4yeLC95KkifeWG1u5EjbRM2A5vSA+L4Drp8P+Ncev5OKpHHtJxy6WzMG7EAPOQvIrQDf3Wd5NlMMLt7UTU2c6eyQORsBF4cNOTIYh9GEcQSx+BZIoszfXtb2SjfyOXHyp6eL7wPDTCZyNY6rFJWoG0/sF4C9p7EnwsjCVyGDgqjeeu2W+QjcWLMCuw9Ni+hI2Z8MomfjOO2DzaAQWBWke7vuv4f7/Cfepe9kTc+3zYlnM/49+Pq0hehyHfTQOrmk2Kum8H8hx9CW2/QOc8cTexSCbRMshnRwdO/at6pr1vgMqL71pPgu6vtObYgs0uPBWNwdhMJx+3Tk2DDMVoHQAUfMRODl4ktMwBlpxaqeGxXi+Tm07h/0MR5Ohv7Ha8OszfpRO0IA/97JV6jtno+dFFq3nVa5K2aTG+HfKplfe0Ok/xbKPwRvfN23cb8gl8h9Ti7taMbrSvyGYMZf6MWP+zMr8POP+Aw==",
+      "after": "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"
+    }
+  }
+}]]></FlowDocument.Tag>
+  <Section Margin="0,24" TextAlignment="Center">
+    <Paragraph FontSize="24" FontWeight="Bold" Margin="12,0">
+      <LineBreak />
+      <Span Foreground="Gray">Qt Visual Studio Tools</Span>
+    </Paragraph>
+    <Paragraph FontSize="42" Margin="12,0" FontWeight="Bold">
+      <Span TextDecorations="Underline">Project Format Conversion</Span>
+    </Paragraph>
+    <Paragraph Margin="12,8" FontSize="18">
+      <Span>Report generated on 2026-12-06 17:11:47</Span>
+    </Paragraph>
+  </Section>
+  <Section>
+    <Paragraph FontSize="32" FontWeight="Bold" Margin="12,0">
+      <Span>Files</Span>
+    </Paragraph>
+    <Paragraph Margin="24,12,0,0">
+      <Span FontFamily="Consolas" FontSize="14" Background="WhiteSmoke"><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+      <LineBreak />
+      <Hyperlink NavigateUri="file://D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj?before">[Before]</Hyperlink>
+      <Hyperlink NavigateUri="file://D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj?after">[After]</Hyperlink>
+      <Hyperlink NavigateUri="file://D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj?diff&amp;before&amp;after">
+                        [Diff before/after]
+                    </Hyperlink>
+      <Hyperlink NavigateUri="file://D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj?diff&amp;before&amp;current">
+                        [Diff before/current]
+                    </Hyperlink>
+      <Hyperlink NavigateUri="file://D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj?diff&amp;after&amp;current">
+                        [Diff after/current]
+                    </Hyperlink>
+      <LineBreak />
+    </Paragraph>
+  </Section>
+  <Section>
+    <Paragraph FontSize="32" FontWeight="Bold" Margin="12,0">
+      <Span>Changes</Span>
+    </Paragraph>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Converting custom build steps to Qt/MSBuild items]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span><![CDATA[      ]]></Span><Span Background="LightCoral"><![CDATA[<AdditionalIncludeDirectories>D:\software\opencv\build\include</AdditionalIncludeDirectories>]]></Span>
+            </Paragraph>
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span><![CDATA[      ]]></Span><Span Background="LightGreen"><![CDATA[<AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;D:\software\opencv\build\include</AdditionalIncludeDirectories>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span><![CDATA[      ]]></Span><Span Background="LightCoral"><![CDATA[<AdditionalIncludeDirectories>D:\software\opencv\build\include</AdditionalIncludeDirectories>]]></Span>
+            </Paragraph>
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span><![CDATA[      ]]></Span><Span Background="LightGreen"><![CDATA[<AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;D:\software\opencv\build\include</AdditionalIncludeDirectories>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Enabling multi-processor compilation]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[      <MultiProcessorCompilation>true</MultiProcessorCompilation>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[      <MultiProcessorCompilation>true</MultiProcessorCompilation>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[      <MultiProcessorCompilation>true</MultiProcessorCompilation>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[      <MultiProcessorCompilation>true</MultiProcessorCompilation>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Project format version]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Keyword>QtVS_v304</Keyword>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Fallback for QTMSBUILD environment variable]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <QtMsBuild Condition="'$(QtMsBuild)'=='' OR !Exists('$(QtMsBuild)\qt.targets')">$(MSBuildProjectDirectory)\QtMsBuild</QtMsBuild>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Default Qt properties]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <Import Project="$(QtMsBuild)\qt_defaults.props" Condition="Exists('$(QtMsBuild)\qt_defaults.props')" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Qt build settings]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|x64'" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Warn if Qt/MSBuild is not found]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <Target Name="QtMsBuildNotFound" BeforeTargets="CustomBuild;ClCompile" Condition="!Exists('$(QtMsBuild)\qt.targets') OR !Exists('$(QtMsBuild)\Qt.props')">]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Message Importance="High" Text="QtMsBuild: could not locate qt.targets, qt.props; project may not build correctly." />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  </Target>]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Qt property sheet]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Import Project="$(QtMsBuild)\Qt.props" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Import Project="$(QtMsBuild)\Qt.props" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Import Project="$(QtMsBuild)\Qt.props" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[    <Import Project="$(QtMsBuild)\Qt.props" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+    <Paragraph FontSize="20" FontWeight="Bold" Margin="12">
+      <Span><![CDATA[🡺 Qt targets]]></Span>
+    </Paragraph>
+    <Table CellSpacing="0" BorderBrush="Gray" BorderThickness="0.5">
+      <Table.Columns>
+        <TableColumn />
+        <TableColumn />
+      </Table.Columns>
+      <TableRowGroup>
+        <TableRow Background="Orange">
+          <TableCell ColumnSpan="2" BorderThickness="0.5" BorderBrush="Gray">
+            <Paragraph Margin="10,5" FontWeight="Bold">
+              <Span><![CDATA[D:\SEU_learn\程序设计\2026-2027秋季学期\TargetTracking\TargetTracking\TargetTracking\TargetTracking.vcxproj]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+        <TableRow>
+          <TableCell ColumnSpan="2" Background="WhiteSmoke" BorderBrush="Gray" BorderThickness="0.5" />
+        </TableRow>
+        <TableRow>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0" />
+          </TableCell>
+          <TableCell BorderThickness="0, 0, 0.5, 0" BorderBrush="Gray">
+            <Paragraph FontFamily="Consolas" Margin="4, 0">
+              <Span Background="LightGreen"><![CDATA[  <Import Project="$(QtMsBuild)\qt.targets" Condition="Exists('$(QtMsBuild)\qt.targets')" />]]></Span>
+            </Paragraph>
+          </TableCell>
+        </TableRow>
+      </TableRowGroup>
+    </Table>
+  </Section>
+  <Section>
+    <Paragraph />
+  </Section>
+</FlowDocument>
+<!--DoK3lcC0TcpsoC036QwsaiVHFTSl1wtU5JvimzjNc94=-->

@@ -1,0 +1,9 @@
+.vs/
+x64/
+.workbuddy/
+.slidep/
+*.user
+*.suo
+*.VC.db
+Debug/
+Release/

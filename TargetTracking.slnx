@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="TargetTracking/TargetTracking.vcxproj" Id="36ddb508-47c2-4d8a-99a4-ed26aae6e7e8" />
+</Solution>
