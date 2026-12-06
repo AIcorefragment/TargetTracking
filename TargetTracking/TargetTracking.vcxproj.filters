@@ -18,5 +18,34 @@
     <ClInclude Include="Core\inc\Types.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="App\inc\Pipeline.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Detect\inc\Detector.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Detect\inc\StubDetector.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Track\inc\StubTracker.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Track\inc\Tracker.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="App\src\Pipeline.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Detect\src\StubDetector.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="main.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Track\src\StubTracker.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
   </ItemGroup>
 </Project>
