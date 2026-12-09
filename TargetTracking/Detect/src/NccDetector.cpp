@@ -24,6 +24,32 @@ void NccDetector::setTemplate(const Image& templ) {
 	}
 }
 
-std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegion) {
-	return {};
+vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegion) {
+	BBox b;
+	b.rect = searchRegion;
+	b.score = nccAt(frame, searchRegion.x, searchRegion.y);
+	vector<BBox> result;
+	result.push_back(b);
+	return result;
+}
+
+double NccDetector::nccAt(const Image& frame, int x, int y)const {
+	double wSum = 0,num=0,wDev=0,wMean=0;
+	for (int j = 0;j < height_;j++) {
+		for (int i = 0;i < width_;i++) {
+			wMean += frame.at(x + i, y + j);
+		}
+	}
+	wMean /= frame.width * frame.height;
+	double d1 = 0, d2 = 0;
+	for (int j = 0;j < height_;j++) {
+		for (int i = 0;i < width_;i++) {
+			d1 = templ_.at(i, j) - tMean_;
+			d2 = frame.at(x + i, y + i) - wMean;
+			num += d1*d2;
+			wDev += d2 * d2;
+		}
+	}
+	if (!wDev * tDevSq_)return 0;	// 防止纯色模板/窗口出现除0情况
+	return num / sqrt(wDev * tDevSq_);
 }
