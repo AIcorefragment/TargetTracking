@@ -11,4 +11,12 @@ public:
 	tt::TrackResult result()const override;
 private:
 	int width_=0, height_=0;
+	tt::TrackResult last_{};
+
+	double smoothed_score_ = 0.0;
+	bool has_smoothed_ = false;
+
+	int high_run_ = 0;
+	int mid_run_ = 0;
+	int low_run_ = 0;
 };
