@@ -1,5 +1,6 @@
 #include<QApplication>
 #include<QMainWindow>
+#include<QDebug>
 #include"NccDetector.h"
 using namespace std;
 using namespace tt;
@@ -20,9 +21,9 @@ int main(int argc, char* argv[]) {
 	frame1.width = 4;
 	frame1.height = 4;
 	frame1.data = { 0,0,0,0, 0,10,20,0, 0,30,40,0, 0,0,0,0 };
-	Rect region{ 1,1,2,2 };
+	Rect region{ 0,0,4,4 };
 	auto boxes1 = det.detect(frame1, region);
-	if (!boxes1.empty())qDebug() << "test1 score = " << boxes1[0].score;
+	if (!boxes1.empty())qDebug() << "score = " << boxes1[0].score << " x="<<boxes1[0].rect.x<<" y="<<boxes1[0].rect.y;
 	else qDebug() << "test1:detect empty";
 
 	/* cjh test code end */
