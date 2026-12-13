@@ -1,7 +1,10 @@
 #include<QApplication>
 #include<QMainWindow>
 #include<QDebug>
+#include<QVector>
+#include<QTimer>
 #include"NccDetector.h"
+#include"ScreenView.h"
 using namespace std;
 using namespace tt;
 
@@ -31,6 +34,29 @@ int main(int argc, char* argv[]) {
 	QMainWindow window;
 	window.setWindowTitle("TargetTracking");
 	window.resize(800, 600);
+	ScreenView* view = new ScreenView(&window);
+	window.setCentralWidget(view);
+
+	QVector<QString>files = {
+		"E:/TargetTracking/target-tracking/test picture/p1.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p2.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p3.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p4.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p5.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p6.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p7.jpg",
+		"E:/TargetTracking/target-tracking/test picture/p8.jpg",
+	};
+
+	QTimer* timer = new QTimer(&window);
+	QObject::connect(timer, &QTimer::timeout, [&]() {
+		static int idx = 0;
+		view->setImage(QImage(files[idx]));
+		idx = (idx + 1) % files.size();
+		});
+
+	timer->start(33);
+	
 	window.show();
 
 	return app.exec();	// 进入Qt事件循环

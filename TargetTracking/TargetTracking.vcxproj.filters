@@ -33,6 +33,9 @@
     <ClInclude Include="Track\inc\Tracker.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="Detect\inc\NccDetector.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp">
@@ -47,5 +50,16 @@
     <ClCompile Include="Track\src\StubTracker.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="Detect\src\NccDetector.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Screen\src\ScreenView.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <QtMoc Include="Screen\inc\ScreenView.h">
+      <Filter>头文件</Filter>
+    </QtMoc>
   </ItemGroup>
 </Project>
