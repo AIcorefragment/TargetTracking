@@ -25,23 +25,26 @@ void NccDetector::setTemplate(const Image& templ) {
 }
 
 vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegion) {
-	BBox bbest;
-	double s = -2;
-	bbest.rect.w = width_;
-	bbest.rect.h = height_;
-	bbest.score = -2;
-	for (int i = 0;i <= searchRegion.w - width_;i++) {
-		for (int j = 0;j <= searchRegion.h - height_;j++) {
+	BBox cbox;
+	vector<BBox> result;
+	int sw = searchRegion.w - width_ + 1, sh = searchRegion.h - height_ + 1;
+	if (sw <= 0 || sh <= 0)return result;
+	vector<double> scores((size_t)sw * sh, -2.0);
+	double s;
+	cbox.rect.w = width_;
+	cbox.rect.h = height_;
+	for (int i = 0;i < sw;i++) {
+		for (int j = 0;j < sh;j++) {
 			s = nccAt(frame, searchRegion.x + i, searchRegion.y + j);
-			if (bbest.score < s) {
-				bbest.score = s;
-				bbest.rect.x = searchRegion.x + i;
-				bbest.rect.y = searchRegion.y + j;
+			scores[(size_t)j*sw+i] = s;
+			if (s>=0.8 && isLocalMax(scores,sw,sh,i,j,s)){	// 后续接入调参调整数值
+				cbox.score = s;
+				cbox.rect.x = searchRegion.x + i;
+				cbox.rect.y = searchRegion.y + j;
+				result.push_back(cbox);
 			}
 		}
 	}
-	vector<BBox> result;
-	result.push_back(bbest);
 	return result;
 }
 
@@ -64,4 +67,14 @@ double NccDetector::nccAt(const Image& frame, int x, int y)const {
 	}
 	if (!(wDev * tDevSq_))return 0;	// 防止纯色模板/窗口出现除0情况
 	return num / sqrt(wDev * tDevSq_);
+}
+
+bool NccDetector::isLocalMax(const vector<double>& scores, int sw, int sh, int i, int j,double s) const{
+	for (int dy = -1;dy <= 1 && dy+j<=sh && dy+j>=0;dy++) {
+		for (int dx = -1;dx <= 1 && dx+i<=sw && dx+i>=0;dx++) {
+			if (dx == 0 && dy == 0)continue;
+			if (scores[(size_t)(j + dy) * sw + i + dx] > s)return false;
+		}
+	}
+	return true;
 }

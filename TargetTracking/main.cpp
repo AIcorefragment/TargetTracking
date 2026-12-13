@@ -21,12 +21,19 @@ int main(int argc, char* argv[]) {
 	det.setTemplate(templ);
 
 	Image frame1;
-	frame1.width = 4;
-	frame1.height = 4;
-	frame1.data = { 0,0,0,0, 0,10,20,0, 0,30,40,0, 0,0,0,0 };
-	Rect region{ 0,0,4,4 };
+	frame1.width = 20;
+	frame1.height = 14;
+	frame1.data.assign(frame1.width * frame1.height, 0);
+	frame1.data[9 * 20 + 7] = 10;
+	frame1.data[9 * 20 + 8] = 20;
+	frame1.data[10 * 20 + 7] = 30;
+	frame1.data[10 * 20 + 8] = 40;
+	Rect region{ 0,0,20,14 };
 	auto boxes1 = det.detect(frame1, region);
-	if (!boxes1.empty())qDebug() << "score = " << boxes1[0].score << " x="<<boxes1[0].rect.x<<" y="<<boxes1[0].rect.y;
+	if (!boxes1.empty()) {
+		for (const auto& b:boxes1)
+			qDebug() << "score =" << b.score << " x =" << b.rect.x << " y =" << b.rect.y;
+	}
 	else qDebug() << "test1:detect empty";
 
 	/* cjh test code end */
