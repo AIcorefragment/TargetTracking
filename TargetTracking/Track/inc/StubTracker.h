@@ -19,4 +19,10 @@ private:
 	int high_run_ = 0;
 	int mid_run_ = 0;
 	int low_run_ = 0;
+
+	tt::Rect box_history_[3]{};
+	int box_count_ = 0;
+	int box_next_ = 0;
+
+	void addBox(const tt::Rect& rect);
 };

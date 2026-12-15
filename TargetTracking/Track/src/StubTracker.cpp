@@ -9,6 +9,34 @@ void StubTracker::setFrameSize(int width, int height) {
 	height_ = height;
 }
 
+void StubTracker::addBox(const tt::Rect& rect)
+{
+	box_history_[box_next_] = rect;   //box_next_是指下一个放置框的索引
+	box_next_ = (box_next_ + 1) % 3;  //环形缓冲：使得始终在0、1、2位置依次放框，然后覆盖掉最旧的一个框
+
+	if (box_count_ < 3) //这里是为了防止一开始两帧只有1或2个有效框时，后面求平均不能直接除以三
+	{
+		box_count_++;
+	}
+
+	int sumX = 0;
+	int sumY = 0;
+	int sumW = 0;
+	int sumH = 0;
+
+	for (int i = 0;i < box_count_;i++) //求和
+	{
+		sumX += box_history_[i].x;
+		sumY += box_history_[i].y;
+		sumW += box_history_[i].w;
+		sumH += box_history_[i].h;
+	}
+	last_.rect.x = sumX / box_count_;  //求平均，作为更新
+	last_.rect.y = sumY / box_count_;
+	last_.rect.w = sumW / box_count_;
+	last_.rect.h = sumH / box_count_;
+}
+
 Rect StubTracker::predictSearchRegion() const {
 	if (last_.state == 0 || last_.rect.w <= 0 || last_.rect.h <= 0)   //还没有目标，或者上一帧丢了：全图搜索
 	{
@@ -83,7 +111,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 	{
 		if (smoothed_score_ > 0.30)
 		{
-			last_.rect = best->rect;
+			addBox(best->rect);
 			last_.state = 1;//accept
 			mid_run_ = 0;
 			low_run_ = 0;
@@ -103,7 +131,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		mid_run_ = 0;
 		low_run_ = 0;
 
-		last_.rect = best->rect;
+		addBox(best->rect);
 		last_.state = 1;//accept
 
 	}
