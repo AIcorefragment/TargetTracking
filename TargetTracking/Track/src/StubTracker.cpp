@@ -107,7 +107,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		smoothed_score_ = 0.5 * rawScore + 0.5 * smoothed_score_;//这里0.5还要根据现实情况调整
 	}
 	//第一次找到目标：中分以上先接受
-	if (last_.rect.w <= 0 || last_.rect.h <= 0)
+	if (last_.state==0||last_.rect.w <= 0 || last_.rect.h <= 0)
 	{
 		if (smoothed_score_ > 0.30)
 		{
@@ -131,8 +131,15 @@ void StubTracker::update(const vector<BBox>& candidates){
 		mid_run_ = 0;
 		low_run_ = 0;
 
-		addBox(best->rect);
-		last_.state = 1;//accept
+		if (last_.state == 2 && high_run_ < 2) //滑行状态下必须连续帧数高分才可以切换为接受状态，这里的2帧可以根据后面实际情况进行调整
+		{
+			last_.state = 2;
+		}
+		else
+		{
+			addBox(best->rect);
+			last_.state = 1;
+		}
 
 	}
 	else if (smoothed_score_ > 0.30)
@@ -141,7 +148,14 @@ void StubTracker::update(const vector<BBox>& candidates){
 		high_run_ = 0;
 		low_run_ = 0;
 
-		last_.state = 2;//coast
+		if (last_.state == 1 && mid_run_ < 3)//接受状态必须连续帧数中分，才可以切换为滑行状态，这里的3帧可以根据后面实际情况进行调整
+		{
+			last_.state = 1;
+		}
+		else
+		{
+			last_.state = 2;
+		}
 	}
 	else
 	{
