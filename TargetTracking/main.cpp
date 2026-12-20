@@ -3,63 +3,90 @@
 #include<QDebug>
 #include<QVector>
 #include<QTimer>
+#include<opencv2/opencv.hpp>
+#include"Pipeline.h"
+#include"StubTracker.h"
 #include"NccDetector.h"
 #include"ScreenView.h"
 using namespace std;
 using namespace tt;
 
+static Image matToImage(const cv::Mat& bgr) {
+	Image img;
+	img.width = bgr.cols;
+	img.height = bgr.rows;
+	img.data.resize((size_t)img.width * img.height);
+
+	for (int y = 0;y < bgr.rows;++y) {
+		const cv::Vec3b* p = bgr.ptr<cv::Vec3b>(y);
+		for (int x = 0;x < bgr.cols;++x) {
+			int b = p[x][0], g = p[x][1], r = p[x][2];
+			img.data[(size_t)y * img.width + x] = (unsigned char)((r * 77 + g * 150 + b * 29) >> 8);
+		}
+	}
+	return img;
+}
+
+static Image downsample(const Image& s, int f) {
+	Image d;
+	d.width = s.width / f;
+	d.height = s.height / f;
+	d.data.resize((size_t)d.width * d.height);
+	for(int y=0;y<d.height;++y)
+		for (int x = 0;x < d.width;++x) {
+			int sum = 0;
+			for (int j = 0;j < f;++j)
+				for (int i = 0;i < f;++i)
+					sum += s.at(x * f + i, y * f + j);
+			d.data[(size_t)y * d.width + x] = (unsigned char)(sum / (f * f));
+		}
+	return d;
+}
+
+const int DS = 4;
+
 int main(int argc, char* argv[]) {
 	QApplication app(argc, argv);
 
-	/* cjh test code begin */
-	Image templ;
-	templ.width = 2;
-	templ.height = 2;
-	templ.data = { 10,20,30,40 };
-
-	NccDetector det;
-	det.setTemplate(templ);
-
-	Image frame1;
-	frame1.width = 20;
-	frame1.height = 14;
-	frame1.data.assign(frame1.width * frame1.height, 0);
-	frame1.data[9 * 20 + 7] = 10;
-	frame1.data[9 * 20 + 8] = 20;
-	frame1.data[10 * 20 + 7] = 30;
-	frame1.data[10 * 20 + 8] = 40;
-	Rect region{ 0,0,20,14 };
-	auto boxes1 = det.detect(frame1, region);
-	if (!boxes1.empty()) {
-		for (const auto& b:boxes1)
-			qDebug() << "score =" << b.score << " x =" << b.rect.x << " y =" << b.rect.y;
+	cv::Mat ref = cv::imread("E:/TargetTracking/target-tracking/testuse/test.png");
+	if (ref.empty()) {
+		qDebug() << "无法读取参考图";
+		return -1;
 	}
-	else qDebug() << "test1:detect empty";
 
-	/* cjh test code end */
+	NccDetector detector;
+	Image tp1 = downsample(matToImage(ref), DS);
+	detector.setTemplate(tp1);
+
+	StubTracker tracker;
+	Pipeline pipeline;
+	pipeline.setDetector(&detector);
+	pipeline.setTracker(&tracker);
+
+	cv::VideoCapture cap("E:/TargetTracking/target-tracking/testuse/test.mp4");
+	if (!cap.isOpened()) {
+		qDebug() << "无法打开视频";
+		return -1;
+	}
 
 	QMainWindow window;
 	window.setWindowTitle("TargetTracking");
-	window.resize(800, 600);
+	window.resize(960, 600);
 	ScreenView* view = new ScreenView(&window);
 	window.setCentralWidget(view);
 
-	QVector<QString>files = {
-		"E:/TargetTracking/target-tracking/test picture/p1.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p2.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p3.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p4.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p5.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p6.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p7.jpg",
-		"E:/TargetTracking/target-tracking/test picture/p8.jpg",
-	};
-
 	QTimer* timer = new QTimer(&window);
 	QObject::connect(timer, &QTimer::timeout, [&]() {
-		static int idx = 0;
-		view->setImage(QImage(files[idx]));
-		idx = (idx + 1) % files.size();
+		cv::Mat frame;
+		if (!cap.read(frame)) {
+			timer->stop();
+			return;
+		}
+		Image small = downsample(matToImage(frame), DS);
+		TrackResult r = pipeline.process(small);
+		QImage qing(frame.data, frame.cols, frame.rows, (int)frame.step, QImage::Format_BGR888);
+		view->setImage(qing.copy());
+		view->setBox(QRect(r.rect.x * DS, r.rect.y * DS, r.rect.w * DS, r.rect.h * DS), r.state);
 		});
 
 	timer->start(33);
