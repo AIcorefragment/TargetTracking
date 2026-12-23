@@ -32,6 +32,10 @@ private:
 
 	void resetKalman(const tt::Rect& rect);
 	void predictKalman();
+	void updateKalman(const tt::Rect& rect);
+	void applyKalmanToLastRect();
+
+	bool invert4x4(const double input[4][4], double output[4][4]);
 
 
 
