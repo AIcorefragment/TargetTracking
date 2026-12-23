@@ -23,6 +23,20 @@ private:
 	tt::Rect box_history_[3]{};
 	int box_count_ = 0;
 	int box_next_ = 0;
+	
+	double kf_x_[8]{};
+	double kf_p_[8][8]{};
+	bool kf_initialized_ = false;
 
 	void addBox(const tt::Rect& rect);
+
+	void resetKalman(const tt::Rect& rect);
+	void predictKalman();
+	void updateKalman(const tt::Rect& rect);
+	void applyKalmanToLastRect();
+
+	bool invert4x4(const double input[4][4], double output[4][4]);
+
+
+
 };

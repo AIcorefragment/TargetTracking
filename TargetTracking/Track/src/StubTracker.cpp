@@ -37,6 +37,97 @@ void StubTracker::addBox(const tt::Rect& rect)
 	last_.rect.h = sumH / box_count_;
 }
 
+void StubTracker::resetKalman(const tt::Rect& rect)
+{
+	for (int i = 0;i < 8;i++)//状态清零
+	{
+		kf_x_[i] = 0.0;
+	}
+	for (int r = 0;r < 8;r++)//协方差清零
+	{
+		for (int c = 0;c < 8;c++)
+		{
+			kf_p_[r][c] = 0.0;
+		}
+	}
+	kf_x_[0] = rect.x + rect.w / 2.0; //中心点的x坐标
+	kf_x_[1] = rect.y + rect.h / 2.0;//中心点的y坐标
+	kf_x_[2] = rect.w;//框宽
+	kf_x_[3] = rect.h;//框高
+	kf_x_[4] = 0.0;//中心点x坐标移动的速度
+	kf_x_[5] = 0.0;//中心点y坐标移动的速度
+	kf_x_[6] = 0.0;//框宽变化的速度
+	kf_x_[7] = 0.0;//框高变化的速度
+
+	const double posVar = 100.0;//位置初始方差，先按初始标准差10像素，后续可以根据实际情况调整
+	const double velVar = 100.0;//速度初始方差，先按初始标准差10像素，后续可以根据实际情况调整
+
+	for (int i = 0;i < 4;i++)
+	{
+		kf_p_[i][i] = posVar;
+	}
+	for (int i = 4;i < 8;i++)
+	{
+		kf_p_[i][i] = velVar;
+	}
+
+	kf_initialized_ = true;
+}
+
+void StubTracker::predictKalman()
+{
+	kf_x_[0] += kf_x_[4];//预测=上一帧cx+vx
+	kf_x_[1] += kf_x_[5];//预测=上一帧cy+vy
+	kf_x_[2] += kf_x_[6];//预测=上一帧w+vw
+	kf_x_[3] += kf_x_[7];//预测 = 上一帧h+vh
+
+	double fp[8][8]{};
+	//P=F*P*F^T（表示F的转置）+Q(对角阵）
+	//先做行变换即实现F*P
+	for (int i = 0;i < 8;i++)
+	{
+		for (int j = 0;j < 8;j++)
+		{
+			fp[i][j] = kf_p_[i][j];
+
+			if (i < 4)
+			{
+				fp[i][j] += kf_p_[i + 4][j];//根据矩阵变化的规律可以发现新位置行=原位置行+对应速度行
+			}
+		}
+	}
+	//再做列变换即实现（F*P）*F^T
+	for (int i = 0;i < 8;i++)
+	{
+		for (int j = 0;j < 8;j++)
+		{
+			double value = fp[i][j];
+
+			if (j < 4)
+			{
+				value += fp[i][j + 4];
+			}
+
+			kf_p_[i][j] = value;
+		}
+	}
+	//加过程噪声Q
+	const double qPos = 0.1;//后期根据实际情况调，qpos越大，更相信检测结果，响应更快但更抖；越小，更相信模型，更平滑但可能跟不上目标
+	const double qVel = 0.5;//后期根据实际情况调，qvel越大，允许速度变化更大，能跟上加速转向，但更容易受噪声影响；越小，速度更稳定，更平滑，但目标突然加速时会滞后
+
+	for (int i = 0;i < 8;i++)
+	{
+		if (i < 4)
+		{
+			kf_p_[i][i] += qPos;
+		}
+		else
+		{
+			kf_p_[i][i] += qVel;
+		}
+	}
+}
+
 Rect StubTracker::predictSearchRegion() const {
 	if (last_.state == 0 || last_.rect.w <= 0 || last_.rect.h <= 0)   //还没有目标，或者上一帧丢了：全图搜索
 	{
@@ -64,7 +155,218 @@ Rect StubTracker::predictSearchRegion() const {
 	return {x1,y1,x2-x1,y2-y1};
 }
 
+bool StubTracker::invert4x4(const double input[4][4], double output[4][4])
+{
+	double a[4][8]{};//增广矩阵
+
+	for (int i = 0;i < 4;i++)
+	{
+		for (int j = 0;j < 4;j++)
+		{
+			a[i][j] = input[i][j];
+			a[i][j + 4] = (i == j) ? 1.0 : 0.0;
+		}
+	}
+	//找到这一列绝对值最大的那一行作为主元
+	for (int col = 0;col < 4;col++)
+	{
+		int pivot = col;
+		double best = fabs(a[col][col]);
+
+		for (int row = col + 1;row < 4;row++)
+		{
+			double value = fabs(a[row][col]);
+			if (value > best)
+			{
+				best = value;
+				pivot = row;
+			}
+		}
+		if (best < 1e-12)  //防止除以太小的数
+		{
+			return false;
+		}
+
+		//如果主元不在对角线位置，那就行变换交换两行位置
+		if (pivot != col)
+		{
+			for (int j = 0;j < 8;j++)
+			{
+				double temp = a[col][j];
+				a[col][j] = a[pivot][j];
+				a[pivot][j] = temp;
+			}
+		}
+		//把主元化为一
+		double div = a[col][col];
+		for (int j = 0;j < 8;j++)
+		{
+			a[col][j] /= div;
+		}
+        //把这一列的其它行都化为0
+		for (int row = 0;row < 4;row++)
+		{
+			double factor;
+			if (row != col)
+			{
+				factor = a[row][col];
+
+				for (int j = 0;j < 8;j++)
+				{
+					a[row][j] -= factor * a[col][j];
+				}
+			}
+		}
+		
+	}
+	//取增广矩阵的右边四列即逆矩阵
+	for (int i = 0;i < 4;i++)
+	{
+		for (int j = 0;j < 4;j++)
+		{
+			output[i][j] = a[i][j + 4];
+		}
+	}
+	return true;
+}
+
+void StubTracker:: updateKalman(const tt::Rect& rect)//用观测来修正预测
+{
+	if (!kf_initialized_)
+	{
+		return;
+	}
+	double z[4];//作为观测数据存储的数组，存储cx，cy，w，h
+
+	z[0] = rect.x + rect.w / 2.0;
+	z[1] = rect.y + rect.h / 2.0;
+	z[2] = rect.w;
+	z[3] = rect.h;
+
+	double y[4];//存储innovation=观测和预测值之差
+
+	for (int i = 0;i < 4;i++)
+	{
+		y[i] = z[i] - kf_x_[i];
+	}
+
+	const double rVal = 25;//测量噪声，这里先用了标准差约五像素的测量噪声，后续可以根据实际情况调整
+
+	double S[4][4]{};//新息协方差矩阵，衡量观测和预测之间的偏移的不确定性，取的是kf_p_的左上角4*4
+
+	for (int i = 0;i < 4;i++)
+	{
+		for (int j = 0;j < 4;j++)
+		{
+			S[i][j] = kf_p_[i][j];
+		}
+	}
+	//给s矩阵对角线加上测量噪声
+	for (int i = 0;i < 4;i++)
+	{
+		S[i][i]+=rVal;
+	}
+
+	double Sinv[4][4]{};//记S的逆矩阵
+	bool ok = invert4x4(S, Sinv);
+	if (!ok)
+	{
+		return;
+	}
+
+	//计算Kalman增益  K=P*H^T(即取p的前四列）*S^-1
+	double K[8][4]{};
+
+	for (int i = 0;i < 8;i++)//做矩阵的乘法
+	{
+		for (int j = 0;j < 4;j++)
+		{
+			double sum = 0.0;
+
+			for (int k = 0;k < 4;k++)
+			{
+				sum += kf_p_[i][k] * Sinv[k][j];
+			}
+
+			K[i][j] = sum;
+		}
+	}
+
+	//更新状态：x=x+K*y（即修正预测）就是K矩阵乘上y矩阵
+	for (int i = 0;i < 8;i++)
+	{
+		double sum = 0.0;
+
+		for (int j = 0;j < 4;j++)
+		{
+			sum += K[i][j] * y[j];
+		}
+
+		kf_x_[i] += sum;
+	}
+
+	//更新协方差：P=P-KHP（即K矩阵乘上P矩阵的前四行）
+	double newP[8][8]{};
+
+	for (int i = 0;i < 8;i++)
+	{
+		for (int j = 0;j < 8;j++)
+		{
+			double sum = 0.0;
+
+			for (int k = 0;k < 4;k++)
+			{
+				sum += K[i][k] * kf_p_[k][j];
+			}
+			newP[i][j] = kf_p_[i][j] - sum;
+		}
+	}
+
+	for (int i = 0;i < 8;i++)
+	{
+		for (int j = 0;j < 8;j++)
+		{
+			kf_p_[i][j] = newP[i][j];
+		}
+	}
+
+}
+
+void StubTracker::applyKalmanToLastRect()
+{
+	if (!kf_initialized_)
+	{
+		return;
+	}
+
+	int w = (int)kf_x_[2];
+	int h = (int)kf_x_[3];
+
+	//w，h可能因为Kalman噪声变成0或负数，所以设置其为1
+	if (w < 1)
+	{
+		w = 1;
+	}
+
+	if (h< 1)
+	{
+		h = 1;
+	}
+
+	last_.rect.x = (int)(kf_x_[0] - w / 2.0);
+	last_.rect.y = (int)(kf_x_[1] - h / 2.0);
+	last_.rect.w = w;
+	last_.rect.h = h;
+
+}
+
 void StubTracker::update(const vector<BBox>& candidates){
+	if (kf_initialized_)
+	{
+		predictKalman();
+		applyKalmanToLastRect();
+	}
+	
 	const int lostFrames = 8;
 	//没有候选:先coast，连续8帧才lost
 	if (candidates.empty())
@@ -77,6 +379,12 @@ void StubTracker::update(const vector<BBox>& candidates){
 		{
 			last_.state = 0;//lost
 			has_smoothed_ = false;
+
+			box_count_ = 0;
+			box_next_ = 0;
+
+			kf_initialized_ = false;
+			
 		}
 		else
 		{
@@ -112,7 +420,11 @@ void StubTracker::update(const vector<BBox>& candidates){
 		if (smoothed_score_ > 0.30)
 		{
 			addBox(best->rect);
+			resetKalman(best->rect);
+			applyKalmanToLastRect();
+			
 			last_.state = 1;//accept
+			
 			mid_run_ = 0;
 			low_run_ = 0;
 			high_run_ = 0;
@@ -138,6 +450,8 @@ void StubTracker::update(const vector<BBox>& candidates){
 		else
 		{
 			addBox(best->rect);
+			updateKalman(best->rect);
+			applyKalmanToLastRect();
 			last_.state = 1;
 		}
 
@@ -166,6 +480,11 @@ void StubTracker::update(const vector<BBox>& candidates){
 		{
 			last_.state = 0;//lost
 			has_smoothed_ = false;
+
+			box_count_ = 0;
+			box_next_ = 0;
+
+			kf_initialized_ = false;
 		}
 		else
 		{
