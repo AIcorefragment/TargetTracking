@@ -3,6 +3,11 @@
 #include<QDebug>
 #include<QVector>
 #include<QTimer>
+#include<QWidget>
+#include<QVBoxLayout>
+#include<QHBoxLayout>
+#include<QSlider>
+#include<QLabel>
 #include<opencv2/opencv.hpp>
 #include"Pipeline.h"
 #include"StubTracker.h"
@@ -71,9 +76,69 @@ int main(int argc, char* argv[]) {
 
 	QMainWindow window;
 	window.setWindowTitle("TargetTracking");
-	window.resize(960, 600);
+	window.resize(1000, 660);
 	ScreenView* view = new ScreenView(&window);
-	window.setCentralWidget(view);
+	QWidget* central = new QWidget(&window);
+	QVBoxLayout* root = new QVBoxLayout(central);
+	root->setContentsMargins(4, 4, 4, 4);
+
+	root->addWidget(view, 1);
+
+	QHBoxLayout* bar = new QHBoxLayout();
+
+	double nccThreshold = 0.80;
+	double trackHigh = 0.60;
+	double trackLow = 0.30;
+	int lostFrames = 8;
+
+	auto makeThresholdRow = [&](const QString& name, int init)->QSlider* {
+		QLabel* lb = new QLabel(name);
+		lb->setMinimumWidth(70);
+		QSlider* sl = new QSlider(Qt::Horizontal);
+		sl->setRange(30, 90);
+		sl->setValue(init);
+		QLabel* val = new QLabel(QString::number(init / 100.0, 'f', 2));
+		val->setFixedWidth(40);
+		QObject::connect(sl, &QSlider::valueChanged, [val](int v) {
+			val->setText(QString::number(v / 100.0, 'f', 2));
+			});
+		bar->addWidget(lb);
+		bar->addWidget(sl, 1);
+		bar->addWidget(val);
+		return sl;
+	};
+
+	auto makeIntRow = [&](const QString& name, int lo, int hi, int init)->QSlider* {
+		QLabel* lb = new QLabel(name);
+		lb->setMinimumWidth(70);
+		QSlider* sl = new QSlider(Qt::Horizontal);
+		sl->setRange(lo, hi);
+		sl->setValue(init);
+		QLabel* val = new QLabel(QString::number(init));
+		val->setFixedWidth(40);
+		QObject::connect(sl, &QSlider::valueChanged, [val](int v) {
+			val->setText(QString::number(v));
+		});
+		bar->addWidget(lb);
+		bar->addWidget(sl, 1);
+		bar->addWidget(val);
+		return sl;
+	};
+
+	QSlider* sNcc = makeThresholdRow("匹配阈值", 80);
+	QObject::connect(sNcc, &QSlider::valueChanged, [&](int v) {nccThreshold = v / 100.0;});
+
+	QSlider* sHigh = makeThresholdRow("跟踪高分", 60);
+	QObject::connect(sHigh, &QSlider::valueChanged, [&](int v) {trackHigh = v / 100.0;});
+
+	QSlider* sLow = makeThresholdRow("跟踪低分", 30);
+	QObject::connect(sLow, &QSlider::valueChanged, [&](int v) {trackLow = v / 100.0;});
+
+	QSlider* sLost = makeIntRow("丢失帧数", 1, 30, 8);
+	QObject::connect(sLost, &QSlider::valueChanged, [&](int v) {lostFrames = v;});
+
+	root->addLayout(bar);
+	window.setCentralWidget(central);
 
 	QTimer* timer = new QTimer(&window);
 	QObject::connect(timer, &QTimer::timeout, [&]() {
@@ -87,7 +152,7 @@ int main(int argc, char* argv[]) {
 		QImage qing(frame.data, frame.cols, frame.rows, (int)frame.step, QImage::Format_BGR888);
 		view->setImage(qing.copy());
 		view->setBox(QRect(r.rect.x * DS, r.rect.y * DS, r.rect.w * DS, r.rect.h * DS), r.state);
-		});
+	});
 
 	timer->start(33);
 	
