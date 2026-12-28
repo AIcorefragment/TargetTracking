@@ -18,4 +18,10 @@ private:
 	QImage m_img;
 	QRect m_box;
 	int m_state = 0;
+
+signals:
+	void nccThresholdChanged(double v);
+	void trackHighChanged(double v);
+	void trackLowChanged(double v);
+	void lostFramesChanged(int v);
 };
