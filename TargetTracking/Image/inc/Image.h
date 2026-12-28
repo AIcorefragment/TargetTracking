@@ -33,4 +33,9 @@ namespace tt {
     ColorImage crop(const ColorImage& src, const Rect& r);
     Rect       scaleRect(const Rect& r, double s);
 
-} 
+    // ---------- 第二批 ----------
+    Image gaussianBlur(const Image& src, int ksize);
+    Image downsample(const Image& src, int factor);
+    Image resizeBilinear(const Image& src, int newW, int newH);
+    Image resizeToHeight(const Image& src, int targetH);
+}  // namespace tt

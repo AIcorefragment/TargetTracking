@@ -1,6 +1,7 @@
 #include "Image.h"
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 
 namespace tt {
 
@@ -124,4 +125,131 @@ namespace tt {
         return o;
     }
 
-} 
+    // 一维高斯核（归一化），ksize 必须是奇数
+    static std::vector<float> makeGaussKernel(int ksize)
+    {
+        int r = ksize / 2;
+        double sigma = ksize / 3.0;
+        std::vector<float> k(ksize);
+        double sum = 0.0;
+        for (int i = 0; i < ksize; ++i) {
+            double d = i - r;
+            k[i] = (float)std::exp(-(d * d) / (2.0 * sigma * sigma));
+            sum += k[i];
+        }
+        for (float& v : k) v = (float)(v / sum);
+        return k;
+    }
+
+    // 可分离高斯：先横向一维，再纵向一维（复杂度 O(2k) 而不是 O(k*k)）
+    Image gaussianBlur(const Image& src, int ksize)
+    {
+        if (src.width <= 0 || src.height <= 0) return Image();
+        if (ksize < 1) ksize = 1;
+        if (ksize % 2 == 0) ++ksize;          // 强制奇数
+        int r = ksize / 2;
+
+        std::vector<float> k = makeGaussKernel(ksize);
+
+        // 横向
+        Image tmp;
+        tmp.width = src.width; tmp.height = src.height;
+        tmp.data.resize((size_t)src.width * src.height);
+        for (int y = 0; y < src.height; ++y) {
+            for (int x = 0; x < src.width; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) {
+                    int xx = x + i;
+                    if (xx < 0) xx = 0;
+                    if (xx >= src.width) xx = src.width - 1;
+                    acc += src.data[(size_t)y * src.width + xx] * k[i + r];
+                }
+                tmp.data[(size_t)y * src.width + x] = (unsigned char)(acc + 0.5f);
+            }
+        }
+
+        // 纵向
+        Image out;
+        out.width = src.width; out.height = src.height;
+        out.data.resize(tmp.data.size());
+        for (int y = 0; y < src.height; ++y) {
+            for (int x = 0; x < src.width; ++x) {
+                float acc = 0.0f;
+                for (int i = -r; i <= r; ++i) {
+                    int yy = y + i;
+                    if (yy < 0) yy = 0;
+                    if (yy >= src.height) yy = src.height - 1;
+                    acc += tmp.data[(size_t)yy * src.width + x] * k[i + r];
+                }
+                out.data[(size_t)y * src.width + x] = (unsigned char)(acc + 0.5f);
+            }
+        }
+        return out;
+    }
+
+    // 先高斯、再隔行抽样（顺序不能反）
+    Image downsample(const Image& src, int factor)
+    {
+        if (factor <= 1) return src;
+        if (src.width <= 0 || src.height <= 0) return Image();
+
+        Image blurred = gaussianBlur(src, 2 * factor + 1);   // 先模糊
+
+        Image out;
+        out.width = src.width / factor;
+        out.height = src.height / factor;
+        if (out.width <= 0 || out.height <= 0) return Image();
+
+        out.data.resize((size_t)out.width * out.height);
+        for (int y = 0; y < out.height; ++y)
+            for (int x = 0; x < out.width; ++x)
+                out.data[(size_t)y * out.width + x] =
+                blurred.data[(size_t)(y * factor) * blurred.width + x * factor];
+        return out;
+    }
+
+    // 双线性插值
+    Image resizeBilinear(const Image& src, int newW, int newH)
+    {
+        Image out;
+        if (newW <= 0 || newH <= 0 || src.width <= 0 || src.height <= 0) return out;
+        out.width = newW; out.height = newH;
+        out.data.resize((size_t)newW * newH);
+
+        for (int y = 0; y < newH; ++y) {
+            float sy = (y + 0.5f) * src.height / newH - 0.5f;
+            if (sy < 0) sy = 0;
+            int y0 = (int)sy;
+            int y1 = std::min(y0 + 1, src.height - 1);
+            float fy = sy - y0;
+
+            for (int x = 0; x < newW; ++x) {
+                float sx = (x + 0.5f) * src.width / newW - 0.5f;
+                if (sx < 0) sx = 0;
+                int x0 = (int)sx;
+                int x1 = std::min(x0 + 1, src.width - 1);
+                float fx = sx - x0;
+
+                float v00 = src.data[(size_t)y0 * src.width + x0];
+                float v01 = src.data[(size_t)y0 * src.width + x1];
+                float v10 = src.data[(size_t)y1 * src.width + x0];
+                float v11 = src.data[(size_t)y1 * src.width + x1];
+
+                float v = (v00 * (1 - fx) + v01 * fx) * (1 - fy)
+                    + (v10 * (1 - fx) + v11 * fx) * fy;
+                out.data[(size_t)y * newW + x] = (unsigned char)(v + 0.5f);
+            }
+        }
+        return out;
+    }
+
+    // 按目标高度等比缩放
+    Image resizeToHeight(const Image& src, int targetH)
+    {
+        if (targetH <= 0 || src.height <= 0 || src.width <= 0) return Image();
+        int newW = (int)((double)src.width * targetH / src.height + 0.5);
+        if (newW < 1) newW = 1;
+        return resizeBilinear(src, newW, targetH);
+    }
+
+}  // namespace tt
