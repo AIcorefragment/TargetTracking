@@ -10,3 +10,8 @@ Release/
 Directory.Build.props
 Directory.Build.targets
 *.bak
+*.obj
+*.exe
+out/
+TargetTracking/tests/build/
+*.md
