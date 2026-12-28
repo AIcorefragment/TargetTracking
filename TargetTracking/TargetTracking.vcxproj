@@ -25,6 +25,7 @@
     <ClInclude Include="Detect\inc\NccDetector.h" />
     <ClInclude Include="Detect\inc\StubDetector.h" />
     <QtMoc Include="Screen\inc\ScreenView.h" />
+    <ClInclude Include="Image\inc\Image.h" />
     <ClInclude Include="Track\inc\StubTracker.h" />
     <ClInclude Include="Track\inc\Tracker.h" />
   </ItemGroup>
@@ -32,6 +33,7 @@
     <ClCompile Include="App\src\Pipeline.cpp" />
     <ClCompile Include="Detect\src\NccDetector.cpp" />
     <ClCompile Include="Detect\src\StubDetector.cpp" />
+    <ClCompile Include="Image\src\Image.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Screen\src\ScreenView.cpp" />
     <ClCompile Include="Track\src\StubTracker.cpp" />
