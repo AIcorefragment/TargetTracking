@@ -7,3 +7,6 @@ x64/
 *.VC.db
 Debug/
 Release/
+Directory.Build.props
+Directory.Build.targets
+*.bak
