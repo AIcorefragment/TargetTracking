@@ -1,12 +1,50 @@
 #include "StubTracker.h"
+#include<cmath>
 using namespace tt;
 using namespace std;
 
-/* 这只是一个临时插头，后续替换成实际算法 */
+
 
 void StubTracker::setFrameSize(int width, int height) {
 	width_ = width;
 	height_ = height;
+}
+void StubTracker::setTrackHigh(double value)
+{
+	if (value < 0.0)
+		value = 0.0;
+	if (value > 1.0)
+		value = 1.0;
+
+	highThreshold_ = value;
+
+	if (lowThreshold_ > highThreshold_)
+	{
+		lowThreshold_ = highThreshold_;
+	}
+}
+
+void StubTracker::setTrackLow(double value)
+{
+	if (value < 0.0)value = 0.0;
+	if (value > 1.0)value = 1.0;
+
+	lowThreshold_ = value;
+
+	if (highThreshold_ < lowThreshold_)
+	{
+		highThreshold_ = lowThreshold_;
+	}
+}
+
+void StubTracker::setLostFrames(int frames)
+{
+	if (frames < 1)
+		frames = 1;
+	if (frames > 100)
+		frames = 100;
+
+	lostFrames_ = frames;
 }
 
 void StubTracker::addBox(const tt::Rect& rect)
@@ -17,6 +55,11 @@ void StubTracker::addBox(const tt::Rect& rect)
 	if (box_count_ < 3) //这里是为了防止一开始两帧只有1或2个有效框时，后面求平均不能直接除以三
 	{
 		box_count_++;
+	}
+
+	if (box_count_ <= 0)
+	{
+		return;
 	}
 
 	int sumX = 0;
@@ -171,18 +214,18 @@ bool StubTracker::invert4x4(const double input[4][4], double output[4][4])
 	for (int col = 0;col < 4;col++)
 	{
 		int pivot = col;
-		double best = fabs(a[col][col]);
+		double best = std::fabs(a[col][col]);
 
 		for (int row = col + 1;row < 4;row++)
 		{
-			double value = fabs(a[row][col]);
+			double value = std::fabs(a[row][col]);
 			if (value > best)
 			{
 				best = value;
 				pivot = row;
 			}
 		}
-		if (best < 1e-12)  //防止除以太小的数
+		if (best < 1e-12||!std::isfinite(best))  //防止除以太小的数
 		{
 			return false;
 		}
@@ -199,6 +242,12 @@ bool StubTracker::invert4x4(const double input[4][4], double output[4][4])
 		}
 		//把主元化为一
 		double div = a[col][col];
+
+		if (std::fabs(div) < 1e-12||!std::isfinite(div))
+		{
+			return false;
+		}
+
 		for (int j = 0;j < 8;j++)
 		{
 			a[col][j] /= div;
@@ -339,6 +388,15 @@ void StubTracker::applyKalmanToLastRect()
 		return;
 	}
 
+	for (int i = 0;i < 8;i++)  //NaN/Inf检查
+	{
+		if (!std::isfinite(kf_x_[i]))
+		{
+			kf_initialized_ = false;
+			return;
+		}
+	}
+
 	int w = (int)kf_x_[2];
 	int h = (int)kf_x_[3];
 
@@ -367,7 +425,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		applyKalmanToLastRect();
 	}
 	
-	const int lostFrames = 8;
+	
 	//没有候选:先coast，连续8帧才lost
 	if (candidates.empty())
 	{
@@ -375,7 +433,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		high_run_ = 0;
 		mid_run_ = 0;
 
-		if (low_run_ >= lostFrames || last_.rect.w <= 0 || last_.rect.h <= 0)
+		if (low_run_ >= lostFrames_ || last_.rect.w <= 0 || last_.rect.h <= 0)
 		{
 			last_.state = 0;//lost
 			has_smoothed_ = false;
@@ -417,7 +475,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 	//第一次找到目标：中分以上先接受
 	if (last_.state==0||last_.rect.w <= 0 || last_.rect.h <= 0)
 	{
-		if (smoothed_score_ > 0.30)
+		if (smoothed_score_ > lowThreshold_)
 		{
 			addBox(best->rect);
 			resetKalman(best->rect);
@@ -437,7 +495,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		return;
 	}
 	//已经有目标，双阈值判断
-	if (smoothed_score_ >= 0.60)
+	if (smoothed_score_ >= highThreshold_)
 	{
 		high_run_++;
 		mid_run_ = 0;
@@ -456,7 +514,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		}
 
 	}
-	else if (smoothed_score_ > 0.30)
+	else if (smoothed_score_ > lowThreshold_)
 	{
 		mid_run_++;
 		high_run_ = 0;
@@ -476,7 +534,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		low_run_++;
 		high_run_ = 0;
 		mid_run_ = 0;
-		if (low_run_ >= lostFrames)
+		if (low_run_ >= lostFrames_)
 		{
 			last_.state = 0;//lost
 			has_smoothed_ = false;
