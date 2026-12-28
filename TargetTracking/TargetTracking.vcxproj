@@ -22,6 +22,8 @@
     <ClInclude Include="App\inc\Pipeline.h" />
     <ClInclude Include="Core\inc\Types.h" />
     <ClInclude Include="Detect\inc\Detector.h" />
+    <ClInclude Include="Detect\inc\ImageOps.h" />
+    <ClInclude Include="Detect\inc\IntegralImage.h" />
     <ClInclude Include="Detect\inc\NccDetector.h" />
     <ClInclude Include="Detect\inc\StubDetector.h" />
     <QtMoc Include="Screen\inc\ScreenView.h" />
@@ -31,6 +33,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp" />
+    <ClCompile Include="Detect\src\ImageOps.cpp" />
+    <ClCompile Include="Detect\src\IntegralImage.cpp" />
     <ClCompile Include="Detect\src\NccDetector.cpp" />
     <ClCompile Include="Detect\src\StubDetector.cpp" />
     <ClCompile Include="Image\src\Image.cpp" />
@@ -80,11 +84,11 @@
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" />
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <QtInstall>Qt 6.12.1 MSVC2022 x64</QtInstall>
-    <QtModules>core;gui;widgets;</QtModules>
+    <QtModules>core;gui;widgets</QtModules>
   </PropertyGroup>
   <PropertyGroup Label="QtSettings" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <QtModules>core;gui;widgets;gui;widgets</QtModules>
     <QtInstall>Qt 6.12.1 MSVC2022 x64</QtInstall>
+    <QtModules>core;gui;widgets</QtModules>
   </PropertyGroup>
   <Target Name="QtMsBuildNotFound" BeforeTargets="CustomBuild;ClCompile" Condition="!Exists('$(QtMsBuild)\qt.targets') OR !Exists('$(QtMsBuild)\Qt.props')">
     <Message Importance="High" Text="QtMsBuild: could not locate qt.targets, qt.props; project may not build correctly." />
