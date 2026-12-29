@@ -53,7 +53,7 @@ namespace tt {
         int width = 0, height = 0;        // 原图尺寸
         std::vector<int64_t> sum;         // (width+1)*(height+1)
     };
-    IntegralImage Integral(const Image& src);
+    IntegralImage makeIntegral(const Image& src);
     int64_t rectSum(const IntegralImage& ii, const Rect& r);
 
     //可选
