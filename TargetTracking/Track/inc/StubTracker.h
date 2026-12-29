@@ -1,7 +1,7 @@
 #pragma once
 #include"Tracker.h"
 
-/* 这只是一个临时插头，后续替换成实际算法 */
+
 
 class StubTracker:public ITracker {
 public:
@@ -9,6 +9,9 @@ public:
 	tt::Rect predictSearchRegion()const override;
 	void update(const std::vector<tt::BBox>& candidates)override;
 	tt::TrackResult result()const override;
+	void setTrackHigh(double value);
+	void setTrackLow(double value);
+	void setLostFrames(int frames);
 private:
 	int width_=0, height_=0;
 	tt::TrackResult last_{};
@@ -37,6 +40,8 @@ private:
 
 	bool invert4x4(const double input[4][4], double output[4][4]);
 
-
+	double highThreshold_ = 0.60;
+	double lowThreshold_ = 0.30;
+	int lostFrames_ = 8;
 
 };
