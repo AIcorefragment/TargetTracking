@@ -33,9 +33,30 @@ namespace tt {
     ColorImage crop(const ColorImage& src, const Rect& r);
     Rect       scaleRect(const Rect& r, double s);
 
-    // ---------- 第二批 ----------
+    //第二批 
     Image gaussianBlur(const Image& src, int ksize);
     Image downsample(const Image& src, int factor);
     Image resizeBilinear(const Image& src, int newW, int newH);
     Image resizeToHeight(const Image& src, int targetH);
+
+    //第三批
+    Rect unscaleRect(const Rect& r, double s);
+    bool loadBMP(const char* path, ColorImage& out);
+    bool saveBMP(const char* path, const Image& src);
+
+    // 结构件
+    struct Pyramid {
+        Image L[3];                  // L0 原图, L1 = 1/2, L2 = 1/4
+    };
+    Pyramid buildPyramid(const Image& src);
+
+    struct IntegralImage {
+        int width = 0, height = 0;        // 原图尺寸
+        std::vector<int64_t> sum;         // (width+1)*(height+1)
+    };
+    IntegralImage Integral(const Image& src);
+    int64_t rectSum(const IntegralImage& ii, const Rect& r);
+
+    //可选
+    Image gammaLUT(const Image& src, double gamma);
 }  // namespace tt
