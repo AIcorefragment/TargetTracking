@@ -1,6 +1,8 @@
 #include "Core/inc/Types.h"
+#include "Detect/inc/ImageOps.h"
 #include "Detect/inc/IntegralImage.h"
 #include "Detect/inc/NccDetector.h"
+#include "Detect/inc/Nms.h"
 
 #include <algorithm>
 #include <chrono>
@@ -356,6 +358,226 @@ bool testIntegralImage() {
     return pass;
 }
 
+bool testNms() {
+    auto t0 = Clock::now();
+    int checked = 0;
+    int failed = 0;
+    auto check = [&](bool cond) {
+        ++checked;
+        if (!cond) ++failed;
+    };
+
+    // 1. Complete overlap (IoU == 1.0)
+    {
+        Rect a{10, 20, 100, 200};
+        double iou = tt::detect::computeIoU(a, a);
+        check(std::isfinite(iou) && std::abs(iou - 1.0) < 1e-9);
+    }
+
+    // 2. No overlap (separated and edge-touching -> IoU == 0.0)
+    {
+        Rect a{0, 0, 50, 50};
+        Rect b{100, 100, 50, 50};
+        Rect c{50, 0, 50, 50};
+        double iouSep = tt::detect::computeIoU(a, b);
+        double iouTouch = tt::detect::computeIoU(a, c);
+        check(std::isfinite(iouSep) && std::abs(iouSep) < 1e-9);
+        check(std::isfinite(iouTouch) && std::abs(iouTouch) < 1e-9);
+    }
+
+    // 3. Partial overlap (IoU = 0.6 > 0.4 suppressed; IoU = 1/3 < 0.4 kept)
+    {
+        Rect a{0, 0, 100, 100};
+        Rect b{25, 0, 100, 100}; // inter=7500, union=12500 -> IoU=0.6
+        Rect c{50, 0, 100, 100}; // inter=5000, union=15000 -> IoU=1/3
+        double iouAB = tt::detect::computeIoU(a, b);
+        double iouAC = tt::detect::computeIoU(a, c);
+        check(std::isfinite(iouAB) && std::abs(iouAB - 0.6) < 1e-9);
+        check(std::isfinite(iouAC) && std::abs(iouAC - (1.0 / 3.0)) < 1e-9);
+
+        std::vector<BBox> input = {
+            {b, 0.70},
+            {a, 0.95},
+            {c, 0.80},
+        };
+        auto out = tt::detect::nms(input, 0.4);
+        check(out.size() == 2);
+        if (out.size() == 2) {
+            check(out[0].rect.x == a.x && std::abs(out[0].score - 0.95) < 1e-9);
+            check(out[1].rect.x == c.x && std::abs(out[1].score - 0.80) < 1e-9);
+        }
+    }
+
+    // 4. Multi-box unsorted clusters -> keep highest score in each cluster, sorted descending
+    {
+        std::vector<BBox> input = {
+            {{100, 100, 100, 100}, 0.81},
+            {{400, 300, 100, 100}, 0.84},
+            {{105, 102, 100, 100}, 0.97},
+            {{110, 105, 100, 100}, 0.88},
+            {{405, 304, 100, 100}, 0.91},
+            {{98,  99,  100, 100}, 0.92},
+            {{102, 101, 100, 100}, 0.85},
+        };
+        auto out = tt::detect::nms(input, 0.4);
+        check(out.size() == 2);
+        if (out.size() == 2) {
+            check(out[0].rect.x == 105 && out[0].rect.y == 102 && std::abs(out[0].score - 0.97) < 1e-9);
+            check(out[1].rect.x == 405 && out[1].rect.y == 304 && std::abs(out[1].score - 0.91) < 1e-9);
+        }
+    }
+
+    // 5. Empty input & zero/negative area rectangles (no division by zero, no NaN/Inf)
+    {
+        double iouZeroBoth = tt::detect::computeIoU(Rect{0, 0, 0, 0}, Rect{0, 0, 0, 0});
+        double iouZeroOne  = tt::detect::computeIoU(Rect{0, 0, 0, 100}, Rect{0, 0, 100, 100});
+        double iouZeroH    = tt::detect::computeIoU(Rect{0, 0, 100, 0}, Rect{0, 0, 100, 0});
+        double iouNeg      = tt::detect::computeIoU(Rect{0, 0, -10, 50}, Rect{0, 0, 100, 100});
+        check(std::isfinite(iouZeroBoth) && std::abs(iouZeroBoth) < 1e-9);
+        check(std::isfinite(iouZeroOne) && std::abs(iouZeroOne) < 1e-9);
+        check(std::isfinite(iouZeroH) && std::abs(iouZeroH) < 1e-9);
+        check(std::isfinite(iouNeg) && std::abs(iouNeg) < 1e-9);
+
+        auto emptyOut = tt::detect::nms({}, 0.4);
+        check(emptyOut.empty());
+
+        std::vector<BBox> zeroBoxes = {
+            {{0, 0, 0, 0}, 0.90},
+            {{0, 0, 0, 0}, 0.80},
+        };
+        auto zeroOut = tt::detect::nms(zeroBoxes, 0.4);
+        bool allFinite = true;
+        for (const auto& b : zeroOut) {
+            if (!std::isfinite(b.score)) allFinite = false;
+        }
+        check(allFinite && zeroOut.size() <= zeroBoxes.size());
+    }
+
+    auto t1 = Clock::now();
+    double ms = elapsedMs(t0, t1);
+
+    bool pass = (failed == 0);
+    std::cout << std::left << std::setw(22) << "U2 (NMS)"
+              << " [" << (pass ? "PASS" : "FAIL") << "] "
+              << "checked=" << checked << ", failed=" << failed
+              << ", time=" << std::fixed << std::setprecision(2) << ms << " ms\n";
+    return pass;
+}
+
+bool testPyramid() {
+    auto t0 = Clock::now();
+    int checked = 0;
+    int failed = 0;
+    auto check = [&](bool cond) {
+        ++checked;
+        if (!cond) ++failed;
+    };
+
+    // 1. Solid images: downsample2x must preserve exact grayscale value without drift
+    for (unsigned char val : {static_cast<unsigned char>(0),
+                              static_cast<unsigned char>(173),
+                              static_cast<unsigned char>(255)}) {
+        Image solid = makeSolidImage(64, 48, val);
+        Image ds = tt::detect::downsample2x(solid);
+        bool ok = (ds.width == 32 && ds.height == 24 && ds.data.size() == 32u * 24u);
+        if (ok) {
+            for (unsigned char px : ds.data) {
+                if (px != val) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check(ok);
+    }
+
+    // 2. Odd dimensions (101x73) -> 50x36 without out-of-bounds access or drift
+    {
+        Image oddSolid = makeSolidImage(101, 73, 91);
+        Image dsSolid = tt::detect::downsample2x(oddSolid);
+        bool okSolid = (dsSolid.width == 50 && dsSolid.height == 36 &&
+                        dsSolid.data.size() == 50u * 36u);
+        if (okSolid) {
+            for (unsigned char px : dsSolid.data) {
+                if (px != 91) {
+                    okSolid = false;
+                    break;
+                }
+            }
+        }
+        check(okSolid);
+
+        Image oddTex = generateRichTextureImage(101, 73, 4242u);
+        Image dsTex = tt::detect::downsample2x(oddTex);
+        check(dsTex.width == 50 && dsTex.height == 36 && dsTex.data.size() == 50u * 36u);
+    }
+
+    // 3. buildPyramid with maxLevels=3 and minDim constraints
+    {
+        // 3a. Full 3 levels: 200x120 -> 100x60 -> 50x30 (minDim=16)
+        Image imgA = generateRichTextureImage(200, 120, 777u);
+        auto pyrA = tt::detect::buildPyramid(imgA, 3, 16);
+        check(pyrA.size() == 3);
+        if (pyrA.size() == 3) {
+            check(pyrA[0].width == 200 && pyrA[0].height == 120);
+            check(pyrA[1].width == 100 && pyrA[1].height == 60);
+            check(pyrA[2].width == 50  && pyrA[2].height == 30);
+        }
+
+        // 3b. minDim stops at 2 levels: 120x80 -> 60x40 (next 30x20 has min=20 < 30)
+        Image imgB = generateRichTextureImage(120, 80, 778u);
+        auto pyrB = tt::detect::buildPyramid(imgB, 3, 30);
+        check(pyrB.size() == 2);
+        if (pyrB.size() == 2) {
+            check(pyrB[0].width == 120 && pyrB[0].height == 80);
+            check(pyrB[1].width == 60  && pyrB[1].height == 40);
+        }
+
+        // 3c. minDim stops at 1 level: 100x64 (next 50x32 has min=32 < 40)
+        Image imgC = generateRichTextureImage(100, 64, 779u);
+        auto pyrC = tt::detect::buildPyramid(imgC, 3, 40);
+        check(pyrC.size() == 1);
+        if (pyrC.size() == 1) {
+            check(pyrC[0].width == 100 && pyrC[0].height == 64);
+        }
+    }
+
+    // 4. Invalid / empty inputs must return empty without crashing
+    {
+        Image emptyImg;
+        Image dsEmpty = tt::detect::downsample2x(emptyImg);
+        check(dsEmpty.width == 0 && dsEmpty.height == 0 && dsEmpty.data.empty());
+        auto pyrEmpty = tt::detect::buildPyramid(emptyImg, 3, 16);
+        check(pyrEmpty.empty());
+
+        Image tinyImg = makeSolidImage(1, 1, 100);
+        Image dsTiny = tt::detect::downsample2x(tinyImg);
+        check(dsTiny.width == 0 && dsTiny.height == 0 && dsTiny.data.empty());
+
+        Image badData;
+        badData.width = 20;
+        badData.height = 20;
+        Image dsBad = tt::detect::downsample2x(badData);
+        check(dsBad.width == 0 && dsBad.height == 0 && dsBad.data.empty());
+        auto pyrBad = tt::detect::buildPyramid(badData, 3, 16);
+        check(pyrBad.empty());
+
+        Image validImg = makeSolidImage(64, 64, 128);
+        auto pyrZeroLevels = tt::detect::buildPyramid(validImg, 0, 16);
+        check(pyrZeroLevels.empty());
+    }
+
+    auto t1 = Clock::now();
+    double ms = elapsedMs(t0, t1);
+
+    bool pass = (failed == 0);
+    std::cout << std::left << std::setw(22) << "U3 (Pyramid)"
+              << " [" << (pass ? "PASS" : "FAIL") << "] "
+              << "checked=" << checked << ", failed=" << failed
+              << ", time=" << std::fixed << std::setprecision(2) << ms << " ms\n";
+    return pass;
+}
+
 } // namespace
 
 int main() {
@@ -378,6 +600,16 @@ int main() {
     // U1 (IntegralImage): unit test on 37x29 image against brute-force sums
     // -------------------------------------------------------------------------
     testIntegralImage() ? ++passCount : ++failCount;
+
+    // -------------------------------------------------------------------------
+    // U2 (NMS): unit test on IoU & non-maximum suppression
+    // -------------------------------------------------------------------------
+    testNms() ? ++passCount : ++failCount;
+
+    // -------------------------------------------------------------------------
+    // U3 (Pyramid): unit test on downsample2x & buildPyramid
+    // -------------------------------------------------------------------------
+    testPyramid() ? ++passCount : ++failCount;
 
     // -------------------------------------------------------------------------
     // T1 (Correctness): 1280x720 rich texture, 100x200 template, large-region search

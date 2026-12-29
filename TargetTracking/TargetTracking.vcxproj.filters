@@ -42,6 +42,9 @@
     <ClInclude Include="Detect\inc\ImageOps.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="Detect\inc\Nms.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp">
@@ -63,6 +66,9 @@
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="Detect\src\ImageOps.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="Detect\src\Nms.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="Screen\src\ScreenView.cpp">

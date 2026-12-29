@@ -25,6 +25,7 @@
     <ClInclude Include="Detect\inc\ImageOps.h" />
     <ClInclude Include="Detect\inc\IntegralImage.h" />
     <ClInclude Include="Detect\inc\NccDetector.h" />
+    <ClInclude Include="Detect\inc\Nms.h" />
     <ClInclude Include="Detect\inc\StubDetector.h" />
     <QtMoc Include="Screen\inc\ScreenView.h" />
     <ClInclude Include="Image\inc\Image.h" />
@@ -36,6 +37,7 @@
     <ClCompile Include="Detect\src\ImageOps.cpp" />
     <ClCompile Include="Detect\src\IntegralImage.cpp" />
     <ClCompile Include="Detect\src\NccDetector.cpp" />
+    <ClCompile Include="Detect\src\Nms.cpp" />
     <ClCompile Include="Detect\src\StubDetector.cpp" />
     <ClCompile Include="Image\src\Image.cpp" />
     <ClCompile Include="main.cpp" />
