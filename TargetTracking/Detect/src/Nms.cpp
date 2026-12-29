@@ -5,13 +5,17 @@ namespace tt::detect {
 /* 计算候选框重叠度 */
 double computeIoU(const tt::Rect& a, const tt::Rect& b) {
     if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0)return 0.0;
-    int ix1 = std::max(a.x, b.x), iy1 = std::max(a.y, b.y),
-        ix2 = std::min(a.w + a.x, b.w + b.x), iy2 = std::min(a.h + a.y, b.h + b.y),
-        iw = ix2 - ix1, ih = iy2 - iy1;
+    int64_t ix1 = std::max<int64_t>(a.x, b.x);
+    int64_t iy1 = std::max<int64_t>(a.y, b.y);
+    int64_t ix2 = std::min<int64_t>(static_cast<int64_t>(a.x) + a.w, static_cast<int64_t>(b.x) + b.w);
+    int64_t iy2 = std::min<int64_t>(static_cast<int64_t>(a.y) + a.h, static_cast<int64_t>(b.y) + b.h);
+    int64_t iw = ix2 - ix1;
+    int64_t ih = iy2 - iy1;
     if (iw <= 0 || ih <= 0)return 0.0;
-    int64_t us = a.h * a.w + b.h * b.w - iw * ih;
+    int64_t inter = iw * ih;
+    int64_t us = static_cast<int64_t>(a.w) * a.h + static_cast<int64_t>(b.w) * b.h - inter;
     if (us <= 0)return 0.0;
-    return (double)iw * ih / us;
+    return static_cast<double>(inter) / static_cast<double>(us);
 }
 
 /* 筛选候选框  */

@@ -10,7 +10,7 @@
 class NccDetector : public IDetector {
 public:
     struct Config {
-        double scoreThreshold = 0.8;
+        double scoreThreshold = 0.45;
         double nmsIoU = 0.4;
         double minScale = 0.50;
         double maxScale = 1.50;
@@ -18,7 +18,7 @@ public:
         double fineScaleStep = 0.01;
         int minTemplateDim = 16;
         int maxPyramidLevels = 3;
-        int topKCoarse = 5;
+        int topKCoarse = 10;
         int refineRadius = 3;
     };
 
@@ -29,6 +29,7 @@ public:
 
     void setTemplate(const tt::Image& templ) override;
     std::vector<tt::BBox> detect(const tt::Image& frame, const tt::Rect& searchRegion) override;
+    bool updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha = 0.10, double beta = 0.05);
 
 private:
     struct PreparedTemplate {
@@ -47,11 +48,10 @@ private:
     };
 
     Config cfg_;
-    PreparedTemplate prepared_;
     tt::Image rawTempl_;    /* 原始参考图 */
-    std::vector<PreparedTemplate> coarseTemplates_; /* 提前算好的粗尺度模板 */
     int pyramidLevels_ = 1;
     std::vector<CoarseScaleEntry> coarseScales_;
+    tt::Image initTempl_;
 
     static PreparedTemplate prepareTemplate(const tt::Image& img, double scale);
     std::vector<tt::BBox> matchSingleScale(const tt::Image& frame,
@@ -66,4 +66,5 @@ private:
                  const PreparedTemplate& pt,
                  int x, int y) const;
     bool isLocalMax(const std::vector<double>& scores, int sw, int sh, int i, int j, double s) const;
+    void rebuildScalesFromRaw();
 };

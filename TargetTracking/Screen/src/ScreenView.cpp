@@ -50,13 +50,14 @@ ScreenView::ScreenView(QWidget* parent)
 		return sl;
 		};
 
-	QSlider* sNcc = makeThresholdRow("匹配阈值", 80);
+	// [Lead fix] 对齐后端初始阈值（ncc=0.40 <= trackLow=0.40 <= trackHigh=0.60）
+	QSlider* sNcc = makeThresholdRow("匹配阈值", 40);
 	QObject::connect(sNcc, &QSlider::valueChanged, this, [this](int v) {emit nccThresholdChanged(v / 100.0);});
 
 	QSlider* sHigh = makeThresholdRow("跟踪高分", 60);
 	QObject::connect(sHigh, &QSlider::valueChanged, this, [this](int v) {emit trackHighChanged(v / 100.0);});
 
-	QSlider* sLow = makeThresholdRow("跟踪低分", 30);
+	QSlider* sLow = makeThresholdRow("跟踪低分", 40);
 	QObject::connect(sLow, &QSlider::valueChanged, this, [this](int v) {emit trackLowChanged(v / 100.0);});
 
 	QSlider* sLost = makeIntRow("丢失帧数", 1, 30, 8);

@@ -6,14 +6,15 @@ namespace tt::detect {
 
     tt::Rect clampRect(const tt::Rect& r, int imgW, int imgH) {
         if (imgW <= 0 || imgH <= 0 || r.w <= 0 || r.h <= 0) return { 0, 0, 0, 0 };
-        int x2 = r.x + r.w;
-        int y2 = r.y + r.h;
-        int nx1 = std::max(0, r.x);
-        int ny1 = std::max(0, r.y);
-        int nx2 = std::min(imgW, x2);
-        int ny2 = std::min(imgH, y2);
+        int64_t x2 = static_cast<int64_t>(r.x) + r.w;
+        int64_t y2 = static_cast<int64_t>(r.y) + r.h;
+        int64_t nx1 = std::max<int64_t>(0, r.x);
+        int64_t ny1 = std::max<int64_t>(0, r.y);
+        int64_t nx2 = std::min<int64_t>(imgW, x2);
+        int64_t ny2 = std::min<int64_t>(imgH, y2);
         if (nx2 <= nx1 || ny2 <= ny1) return { 0, 0, 0, 0 };
-        return { nx1, ny1, nx2 - nx1, ny2 - ny1 };
+        return { static_cast<int>(nx1), static_cast<int>(ny1),
+                 static_cast<int>(nx2 - nx1), static_cast<int>(ny2 - ny1) };
     }
 
     tt::Image downsample2x(const tt::Image& src) {

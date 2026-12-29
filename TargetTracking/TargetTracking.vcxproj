@@ -161,6 +161,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;D:\software\opencv\build\include;$(ProjectDir)Core\inc;$(ProjectDir)Core\src;$(ProjectDir)Detect\inc;$(ProjectDir)Detect\src;$(ProjectDir)App\src;$(ProjectDir)App\inc;$(ProjectDir)Image\inc;$(ProjectDir)Image\src;$(ProjectDir)Screen\inc;$(ProjectDir)Screen\src;$(ProjectDir)Track\inc;$(ProjectDir)Track\src</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -183,6 +184,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>GeneratedFiles\$(ConfigurationName);GeneratedFiles;D:\software\opencv\build\include;$(ProjectDir)Core\inc;$(ProjectDir)Core\src;$(ProjectDir)Detect\inc;$(ProjectDir)Detect\src;$(ProjectDir)App\src;$(ProjectDir)App\inc;$(ProjectDir)Image\inc;$(ProjectDir)Image\src;$(ProjectDir)Screen\inc;$(ProjectDir)Screen\src;$(ProjectDir)Track\inc;$(ProjectDir)Track\src</AdditionalIncludeDirectories>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>

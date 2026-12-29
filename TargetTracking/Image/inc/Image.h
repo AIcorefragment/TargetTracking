@@ -1,5 +1,4 @@
-#pragma once
-#pragma once
+#pragma once	// [Lead fix] 移除重复的 #pragma once
 #include <vector>
 #include <cstdint>
 #include "Types.h"  

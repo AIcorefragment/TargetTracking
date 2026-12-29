@@ -42,9 +42,8 @@ NccDetector::PreparedTemplate NccDetector::prepareTemplate(const Image& img, dou
 }
 
 void NccDetector::setTemplate(const Image& templ) {
+    initTempl_ = {};
     rawTempl_ = {};
-    prepared_ = {};
-    coarseTemplates_.clear();
     coarseScales_.clear();
     pyramidLevels_ = 1;
 
@@ -53,28 +52,39 @@ void NccDetector::setTemplate(const Image& templ) {
         return;
     }
 
+    initTempl_ = templ;
     rawTempl_ = templ;
-    prepared_ = prepareTemplate(templ, 1.0);
+    rebuildScalesFromRaw();
+}
 
-    pyramidLevels_ = std::max(1,static_cast<int>(tt::detect::buildPyramid(templ, cfg_.maxPyramidLevels, cfg_.minTemplateDim).size()));
+bool NccDetector::updateTemplate(const Image& frame, const Rect& box, double alpha, double beta) {
+    if (rawTempl_.width <= 0 || rawTempl_.height <= 0 || rawTempl_.data.size() < (size_t)rawTempl_.width * rawTempl_.height ||
+        initTempl_.width <= 0 || initTempl_.height <= 0 || initTempl_.data.size() < (size_t)initTempl_.width * initTempl_.height ||
+        frame.width <= 0 || frame.height <= 0 || frame.data.size() < (size_t)frame.width * frame.height ||
+        rawTempl_.width != initTempl_.width || rawTempl_.height != initTempl_.height)return false;
+    if (box.w <= 0 || box.h <= 0)return false;
+    if (alpha <= 0.0 || beta < 0.0 || alpha + beta >= 1.0)return false;
+    
+    const size_t total = static_cast<size_t>(rawTempl_.width) * static_cast<size_t>(rawTempl_.height);
+    double wCurr = 1.0 - alpha - beta;
+    tt::Image patch = tt::detect::cropImage(frame, box);
+    tt::Image resized;
 
-    for (double s = cfg_.minScale; s <= cfg_.maxScale + 1e-9; s += cfg_.coarseScaleStep) {
-        int nw = static_cast<int>(std::round(templ.width * s));
-        int nh = static_cast<int>(std::round(templ.height * s));
-        if (nw < cfg_.minTemplateDim || nh < cfg_.minTemplateDim) continue;
-
-        Image scaled = (nw == templ.width && nh == templ.height)? templ: tt::resizeBilinear(templ, nw, nh);
-        std::vector<tt::Image> sPyr = tt::detect::buildPyramid(scaled, pyramidLevels_, 8);
-        CoarseScaleEntry entry;
-        entry.scale = s;
-        for (size_t l = 0;l < sPyr.size();l++) {
-            PreparedTemplate pt = prepareTemplate(sPyr[l], s);
-            entry.levels.push_back(std::move(pt));
-        }
-        if (!entry.levels.empty() && entry.levels[0].devSq > 1e-9) {
-            coarseScales_.push_back(std::move(entry));
-        }
+    if (patch.width < cfg_.minTemplateDim || patch.height < cfg_.minTemplateDim)return false;
+    if (patch.width != rawTempl_.width || patch.height != rawTempl_.height) {
+        resized = tt::resizeBilinear(patch, rawTempl_.width, rawTempl_.height);
     }
+    else resized = std::move(patch);
+    if (resized.data.size() < total)return false;
+    
+    /* 逐像素融合 */
+    for (size_t i = 0;i < total;i++) {
+        int blended = static_cast<int>(std::lround(wCurr * rawTempl_.data[i] + alpha * resized.data[i] + beta * initTempl_.data[i]));
+        rawTempl_.data[i] = static_cast<unsigned char>(std::clamp(blended, 0, 255));
+    }
+    rebuildScalesFromRaw();
+    
+    return!coarseScales_.empty();
 }
 
 std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegion) {
@@ -133,9 +143,26 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
 
     std::sort(curCandidates.begin(), curCandidates.end(),
         [](const Candidate& a, const Candidate& b) { return a.box.score > b.box.score; });
-    if (cfg_.topKCoarse > 0 && curCandidates.size() > static_cast<size_t>(cfg_.topKCoarse)) {
-        curCandidates.resize(static_cast<size_t>(cfg_.topKCoarse));
+
+    // 顶层按空间位置做跨尺度 NMS，避免同一背景区域跨尺度占满 topKCoarse 名额
+    std::vector<Candidate> filteredCoarse;
+    filteredCoarse.reserve(curCandidates.size());
+    for (const auto& c : curCandidates) {
+        bool overlap = false;
+        for (const auto& kept : filteredCoarse) {
+            if (tt::detect::computeIoU(c.box.rect, kept.box.rect) > cfg_.nmsIoU) {
+                overlap = true;
+                break;
+            }
+        }
+        if (!overlap) {
+            filteredCoarse.push_back(c);
+            if (cfg_.topKCoarse > 0 && filteredCoarse.size() >= static_cast<size_t>(cfg_.topKCoarse)) {
+                break;
+            }
+        }
     }
+    curCandidates = std::move(filteredCoarse);
 
     // 2. 逐层向下 7x7 邻域精修（此时 top-1 -> 0 结束后，integral 正好是第 0 层积分图）
     const int r = cfg_.refineRadius;
@@ -338,3 +365,43 @@ std::vector<BBox> NccDetector::matchSingleScale(const Image& frame,
     }
     return tt::detect::nms(std::move(result), cfg_.nmsIoU);
 }
+
+void NccDetector::rebuildScalesFromRaw() {
+    coarseScales_.clear();
+    pyramidLevels_ = 1;
+    if (rawTempl_.width <= 0 || rawTempl_.height <= 0 ||
+        rawTempl_.data.size() < static_cast<size_t>(rawTempl_.width) * static_cast<size_t>(rawTempl_.height)) {
+        return;
+    }
+    // 按最小有效缩放尺寸确定金字塔层数，确保所有有效尺度都能建满 pyramidLevels_ 层
+    int minNw = std::max(cfg_.minTemplateDim, static_cast<int>(std::round(rawTempl_.width * cfg_.minScale)));
+    int minNh = std::max(cfg_.minTemplateDim, static_cast<int>(std::round(rawTempl_.height * cfg_.minScale)));
+    int levels = 1;
+    int cw = minNw, ch = minNh;
+    while (levels < cfg_.maxPyramidLevels && (cw / 2) >= 8 && (ch / 2) >= 8) {
+        cw /= 2;
+        ch /= 2;
+        ++levels;
+    }
+    pyramidLevels_ = levels;
+
+    for (double s = cfg_.minScale; s <= cfg_.maxScale + 1e-9; s += cfg_.coarseScaleStep) {
+        int nw = static_cast<int>(std::round(rawTempl_.width * s));
+        int nh = static_cast<int>(std::round(rawTempl_.height * s));
+        if (nw < cfg_.minTemplateDim || nh < cfg_.minTemplateDim) continue;
+
+        Image scaled = (nw == rawTempl_.width && nh == rawTempl_.height) ? rawTempl_ : tt::resizeBilinear(rawTempl_, nw, nh);
+        std::vector<tt::Image> sPyr = tt::detect::buildPyramid(scaled, pyramidLevels_, 8);
+        if (static_cast<int>(sPyr.size()) < pyramidLevels_) continue;
+        CoarseScaleEntry entry;
+        entry.scale = s;
+        for (int l = 0; l < pyramidLevels_; ++l) {
+            PreparedTemplate pt = prepareTemplate(sPyr[static_cast<size_t>(l)], s);
+            entry.levels.push_back(std::move(pt));
+        }
+        if (!entry.levels.empty() && entry.levels[0].devSq > 1e-9) {
+            coarseScales_.push_back(std::move(entry));
+        }
+    }
+}
+

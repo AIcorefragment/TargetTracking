@@ -1,5 +1,6 @@
 #include "StubTracker.h"
-#include<cmath>
+#include <algorithm>	// [Lead fix] 用于 std::max / std::clamp
+#include <cmath>
 using namespace tt;
 using namespace std;
 
@@ -176,26 +177,26 @@ Rect StubTracker::predictSearchRegion() const {
 	{
 		return{ 0,0,width_,height_ };
 	}
-	//以上一帧框为中心，左右各扩半个框宽，上下各扩半个框高,形成搜索范围
-	const int marginX = last_.rect.w / 2;
-	const int marginY = last_.rect.h / 2;
+	// [Lead fix] 设置最小搜索边距并在 COAST 阶段扩大 1.5 倍，同时双向 clamp 防负宽高
+	int marginX = std::max(last_.rect.w / 2, 32);
+	int marginY = std::max(last_.rect.h / 2, 32);
+	if (last_.state == 2)
+	{
+		marginX = static_cast<int>(marginX * 1.5);
+		marginY = static_cast<int>(marginY * 1.5);
+	}
 
-	int x1 = last_.rect.x - marginX;
-	int y1 = last_.rect.y - marginY;
-	int x2 = last_.rect.x + last_.rect.w+ marginX;
-	int y2 = last_.rect.y + last_.rect.h+ marginY;
+	int x1 = std::clamp(last_.rect.x - marginX, 0, width_);
+	int y1 = std::clamp(last_.rect.y - marginY, 0, height_);
+	int x2 = std::clamp(last_.rect.x + last_.rect.w + marginX, 0, width_);
+	int y2 = std::clamp(last_.rect.y + last_.rect.h + marginY, 0, height_);
 
-	//不能超出画面
-	if (x1 < 0)
-		x1 = 0;
-	if (y1 < 0)
-		y1 = 0;
-	if (x2 > width_)
-		x2 = width_;
-	if (y2 > height_)
-		y2 = height_;
+	if (x2 <= x1 || y2 <= y1)
+	{
+		return { 0, 0, width_, height_ };
+	}
 
-	return {x1,y1,x2-x1,y2-y1};
+	return { x1, y1, x2 - x1, y2 - y1 };
 }
 
 bool StubTracker::invert4x4(const double input[4][4], double output[4][4])
@@ -426,9 +427,14 @@ void StubTracker::update(const vector<BBox>& candidates){
 	}
 	
 	
-	//没有候选:先coast，连续8帧才lost
+	//没有候选:先coast，连续 lostFrames_ 帧才 lost
 	if (candidates.empty())
 	{
+		// [Lead fix] 空候选时衰减平滑分数，防止丢失前高分污染后续重检
+		if (has_smoothed_)
+		{
+			smoothed_score_ *= 0.5;
+		}
 		low_run_++;
 		high_run_ = 0;
 		mid_run_ = 0;
@@ -442,7 +448,9 @@ void StubTracker::update(const vector<BBox>& candidates){
 			box_next_ = 0;
 
 			kf_initialized_ = false;
-			
+			mid_run_ = 0;
+			low_run_ = 0;
+			high_run_ = 0;
 		}
 		else
 		{
@@ -472,12 +480,11 @@ void StubTracker::update(const vector<BBox>& candidates){
 	{
 		smoothed_score_ = 0.5 * rawScore + 0.5 * smoothed_score_;//这里0.5还要根据现实情况调整
 	}
-	//第一次找到目标：中分以上先接受
+	// [Lead fix] LOST->TRACKING 重捕获须达到 highThreshold_；移除会被 applyKalmanToLastRect 覆写的冗余 addBox
 	if (last_.state==0||last_.rect.w <= 0 || last_.rect.h <= 0)
 	{
-		if (smoothed_score_ > lowThreshold_)
+		if (smoothed_score_ >= highThreshold_)
 		{
-			addBox(best->rect);
 			resetKalman(best->rect);
 			applyKalmanToLastRect();
 			
@@ -507,7 +514,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		}
 		else
 		{
-			addBox(best->rect);
+			// [Lead fix] 以卡尔曼 applyKalmanToLastRect() 作为唯一平滑输出，移除被覆写的冗余 addBox
 			updateKalman(best->rect);
 			applyKalmanToLastRect();
 			last_.state = 1;
@@ -516,13 +523,29 @@ void StubTracker::update(const vector<BBox>& candidates){
 	}
 	else if (smoothed_score_ > lowThreshold_)
 	{
+		// [Lead fix] 中分累加 low_run_ 防止滑行死锁；state==1 维持期同步更新卡尔曼防止惯性飘框
 		mid_run_++;
+		low_run_++;
 		high_run_ = 0;
-		low_run_ = 0;
 
 		if (last_.state == 1 && mid_run_ < 3)//接受状态必须连续帧数中分，才可以切换为滑行状态，这里的3帧可以根据后面实际情况进行调整
 		{
+			updateKalman(best->rect);
+			applyKalmanToLastRect();
 			last_.state = 1;
+		}
+		else if (low_run_ >= lostFrames_)
+		{
+			last_.state = 0;//lost
+			has_smoothed_ = false;
+
+			box_count_ = 0;
+			box_next_ = 0;
+
+			kf_initialized_ = false;
+			mid_run_ = 0;
+			low_run_ = 0;
+			high_run_ = 0;
 		}
 		else
 		{
@@ -543,6 +566,10 @@ void StubTracker::update(const vector<BBox>& candidates){
 			box_next_ = 0;
 
 			kf_initialized_ = false;
+			// [Lead fix] 进入 lost 时同步重置所有连帧计数器
+			mid_run_ = 0;
+			low_run_ = 0;
+			high_run_ = 0;
 		}
 		else
 		{
