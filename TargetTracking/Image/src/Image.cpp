@@ -2,13 +2,28 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 namespace tt {
+        //校验
+    static bool validGray(const Image& im)
+    {
+        return im.width > 0 && im.height > 0 &&
+            im.data.size() == (size_t)im.width * im.height;
+    }
 
+    static bool validColor(const ColorImage& im)
+    {
+        return im.width > 0 && im.height > 0 &&
+            im.data.size() == (size_t)im.width * im.height * 3;
+    }
+
+        //第一批
     // 把 cv::Mat 的 data 拷贝成一块带 step 的连续 BGR 缓冲
     ColorImage toColorImage(const unsigned char* bgr, int w, int h, int step)
     {
         ColorImage out;
+        if (!bgr || w <= 0 || h <= 0 || step <= 0 || step < w * 3) return out;
         out.width = w; out.height = h;
         out.data.resize((size_t)w * h * 3);
         for (int y = 0; y < h; ++y)
@@ -19,6 +34,7 @@ namespace tt {
     // 加权灰度：0.299R + 0.587G + 0.114B（乘 1000 取整）
     Image toGray(const ColorImage& src)
     {
+        if (!validColor(src)) return Image();
         Image g;
         g.width = src.width; g.height = src.height;
         g.data.resize((size_t)src.width * src.height);
@@ -37,6 +53,7 @@ namespace tt {
     // 色度：r = R/(R+G+B+1), g = G/(R+G+B+1)，乘 255 存 byte
     Chroma toChroma(const ColorImage& src)
     {
+        if (!validColor(src)) return Chroma();
         Chroma c;
         c.width = src.width; c.height = src.height;
         size_t n = (size_t)src.width * src.height;
@@ -54,6 +71,9 @@ namespace tt {
     // 上下分块直方图：各 16x16，块内归一化，combined = 0.7*上 + 0.3*下
     Hist makeHist(const Chroma& c)
     {
+        if (c.width <= 0 || c.height <= 0 ||
+            c.r.size() != (size_t)c.width * c.height ||
+            c.g.size() != c.r.size()) return Hist();
         Hist h;
         int bins = Hist::GRID * Hist::GRID;
         h.upper.assign(bins, 0.0f);
@@ -82,6 +102,7 @@ namespace tt {
     // 灰度裁剪：先夹回图内，越界直接返回空图
     Image crop(const Image& src, const Rect& r)
     {
+        if (!validGray(src)) return Image();
         Image out;
         int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
         int x1 = std::min(src.width, r.x + r.w);
@@ -99,6 +120,7 @@ namespace tt {
     // 彩色裁剪（同上，3 字节/像素）
     ColorImage crop(const ColorImage& src, const Rect& r)
     {
+        if (!validColor(src)) return ColorImage();
         ColorImage out;
         int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
         int x1 = std::min(src.width, r.x + r.w);
@@ -125,6 +147,7 @@ namespace tt {
         return o;
     }
 
+        //第二批
     // 一维高斯核（归一化），ksize 必须是奇数
     static std::vector<float> makeGaussKernel(int ksize)
     {
@@ -144,7 +167,7 @@ namespace tt {
     // 可分离高斯：先横向一维，再纵向一维（复杂度 O(2k) 而不是 O(k*k)）
     Image gaussianBlur(const Image& src, int ksize)
     {
-        if (src.width <= 0 || src.height <= 0) return Image();
+        if (!validGray(src)) return Image();
         if (ksize < 1) ksize = 1;
         if (ksize % 2 == 0) ++ksize;          // 强制奇数
         int r = ksize / 2;
@@ -191,7 +214,7 @@ namespace tt {
     Image downsample(const Image& src, int factor)
     {
         if (factor <= 1) return src;
-        if (src.width <= 0 || src.height <= 0) return Image();
+        if (!validGray(src)) return Image();
 
         Image blurred = gaussianBlur(src, 2 * factor + 1);   // 先模糊
 
@@ -212,7 +235,8 @@ namespace tt {
     Image resizeBilinear(const Image& src, int newW, int newH)
     {
         Image out;
-        if (newW <= 0 || newH <= 0 || src.width <= 0 || src.height <= 0) return out;
+        if (!validGray(src)) return out;
+        if (newW <= 0 || newH <= 0) return out;
         out.width = newW; out.height = newH;
         out.data.resize((size_t)newW * newH);
 
@@ -246,10 +270,193 @@ namespace tt {
     // 按目标高度等比缩放
     Image resizeToHeight(const Image& src, int targetH)
     {
-        if (targetH <= 0 || src.height <= 0 || src.width <= 0) return Image();
+        if (!validGray(src)) return Image();
+        if (targetH <= 0) return Image();
         int newW = (int)((double)src.width * targetH / src.height + 0.5);
         if (newW < 1) newW = 1;
         return resizeBilinear(src, newW, targetH);
     }
 
+       //第三批
+// scaleRect 的逆运算
+    Rect unscaleRect(const Rect& r, double s)
+    {
+        Rect o;
+        if (s == 0.0) return o;
+        o.x = (int)(r.x / s + 0.5);
+        o.y = (int)(r.y / s + 0.5);
+        o.w = (int)(r.w / s + 0.5);
+        o.h = (int)(r.h / s + 0.5);
+        return o;
+    }
+
+    // 读 24/32 位 BMP：注意每行 4 字节对齐、自底向上、逐字节拼
+    bool loadBMP(const char* path, ColorImage& out)
+    {
+        if (!path) return false;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+
+        unsigned char fh[14], ih[40];
+        f.read((char*)fh, 14);
+        f.read((char*)ih, 40);
+        if (!f) return false;
+        if (fh[0] != 'B' || fh[1] != 'M') return false;
+
+        auto rd32 = [](const unsigned char* p) -> unsigned int {
+            return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+                | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+            };
+
+        int dataOff = (int)rd32(fh + 10);
+        int w = (int)rd32(ih + 4);
+        int h = (int)rd32(ih + 8);
+        int bpp = (int)ih[14] | ((int)ih[15] << 8);
+        int compression = (int)rd32(ih + 16);
+
+        if (w <= 0 || h == 0) return false;
+        if (bpp != 24 && bpp != 32) return false;
+        if (compression != 0) return false;
+
+        bool topDown = (h < 0);
+        if (h < 0) h = -h;
+
+        int bytesPerPixel = bpp / 8;
+        int rowSize = ((w * bytesPerPixel) + 3) & ~3;
+
+        out.width = w; out.height = h;
+        out.data.resize((size_t)w * h * 3);
+
+        f.seekg(dataOff, std::ios::beg);
+        if (!f) return false;
+
+        std::vector<unsigned char> row(rowSize);
+        for (int y = 0; y < h; ++y) {
+            f.read((char*)row.data(), rowSize);
+            if (!f) return false;
+            int ty = topDown ? y : (h - 1 - y);
+            unsigned char* dst = &out.data[(size_t)ty * w * 3];
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3] = row[x * bytesPerPixel];
+                dst[x * 3 + 1] = row[x * bytesPerPixel + 1];
+                dst[x * 3 + 2] = row[x * bytesPerPixel + 2];
+            }
+        }
+        return true;
+    }
+
+    // 存 24 位 BMP（灰度图写成三个通道相同的值）
+    bool saveBMP(const char* path, const Image& src)
+    {
+        if (!path || !validGray(src)) return false;
+
+        int rowSize = ((src.width * 3) + 3) & ~3;
+        int dataSize = rowSize * src.height;
+        int fileSize = 54 + dataSize;
+
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+
+        auto wr16 = [&f](unsigned int v) {
+            unsigned char b[2] = { (unsigned char)(v & 255), (unsigned char)((v >> 8) & 255) };
+            f.write((const char*)b, 2);
+            };
+        auto wr32 = [&f](unsigned int v) {
+            unsigned char b[4] = { (unsigned char)(v & 255), (unsigned char)((v >> 8) & 255),
+                                   (unsigned char)((v >> 16) & 255), (unsigned char)((v >> 24) & 255) };
+            f.write((const char*)b, 4);
+            };
+
+        f.write("BM", 2);
+        wr32((unsigned int)fileSize);
+        wr16(0); wr16(0);
+        wr32(54);
+
+        wr32(40);
+        wr32((unsigned int)src.width);
+        wr32((unsigned int)src.height);   // 正数 = 自底向上
+        wr16(1);
+        wr16(24);
+        wr32(0);
+        wr32((unsigned int)dataSize);
+        wr32(0); wr32(0); wr32(0); wr32(0);
+
+        for (int y = src.height - 1; y >= 0; --y) {
+            for (int x = 0; x < src.width; ++x) {
+                unsigned char v = src.data[(size_t)y * src.width + x];
+                f.write((const char*)&v, 1);
+                f.write((const char*)&v, 1);
+                f.write((const char*)&v, 1);
+            }
+            char z = 0;
+            for (int i = 0; i < rowSize - src.width * 3; ++i) f.write(&z, 1);
+        }
+        return true;
+    }
+
+    // 结构件
+
+    Pyramid buildPyramid(const Image& src)
+    {
+        Pyramid p;
+        if (!validGray(src)) return p;
+        p.L[0] = src;
+        p.L[1] = downsample(src, 2);
+        p.L[2] = downsample(p.L[1], 2);
+        return p;
+    }
+
+    IntegralImage makeIntegral(const Image& src)
+    {
+        IntegralImage ii;
+        if (!validGray(src)) return ii;
+        ii.width = src.width; ii.height = src.height;
+        int w = src.width + 1, h = src.height + 1;
+        ii.sum.assign((size_t)w * h, 0);
+
+        for (int y = 0; y < src.height; ++y) {
+            int64_t rowSum = 0;
+            for (int x = 0; x < src.width; ++x) {
+                rowSum += src.data[(size_t)y * src.width + x];
+                ii.sum[(size_t)(y + 1) * w + (x + 1)] =
+                    ii.sum[(size_t)y * w + (x + 1)] + rowSum;
+            }
+        }
+        return ii;
+    }
+
+    // 任意矩形求和：4 次加减，O(1)
+    int64_t rectSum(const IntegralImage& ii, const Rect& r)
+    {
+        if (ii.sum.size() != (size_t)(ii.width + 1) * (ii.height + 1)) return 0;
+        int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
+        int x1 = std::min(ii.width, r.x + r.w);
+        int y1 = std::min(ii.height, r.y + r.h);
+        if (x1 <= x0 || y1 <= y0) return 0;
+
+        int w = ii.width + 1;
+        return ii.sum[(size_t)y1 * w + x1]
+            - ii.sum[(size_t)y0 * w + x1]
+            - ii.sum[(size_t)y1 * w + x0]
+            + ii.sum[(size_t)y0 * w + x0];
+    }
+
+    // 可选
+
+    Image gammaLUT(const Image& src, double gamma)
+    {
+        Image out;
+        if (!validGray(src)) return out;
+        if (gamma <= 0.0) gamma = 1.0;
+
+        unsigned char lut[256];
+        for (int i = 0; i < 256; ++i)
+            lut[i] = (unsigned char)(255.0 * std::pow(i / 255.0, 1.0 / gamma) + 0.5);
+
+        out.width = src.width; out.height = src.height;
+        out.data.resize(src.data.size());
+        for (size_t i = 0; i < src.data.size(); ++i)
+            out.data[i] = lut[src.data[i]];
+        return out;
+    }
 }  // namespace tt
