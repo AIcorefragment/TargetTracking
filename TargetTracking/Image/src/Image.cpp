@@ -2,7 +2,6 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
-#include <fstream>                                                                                                                                             
 
 namespace tt {
 
@@ -125,7 +124,7 @@ namespace tt {
         o.h = (int)(r.h * s + 0.5);
         return o;
     }
-       //第二批
+
     // 一维高斯核（归一化），ksize 必须是奇数
     static std::vector<float> makeGaussKernel(int ksize)
     {
@@ -253,180 +252,4 @@ namespace tt {
         return resizeBilinear(src, newW, targetH);
     }
 
-    // 第三批
-// scaleRect 的逆运算
-    Rect unscaleRect(const Rect& r, double s)
-    {
-        Rect o;
-        if (s == 0.0) return o;
-        o.x = (int)(r.x / s + 0.5);
-        o.y = (int)(r.y / s + 0.5);
-        o.w = (int)(r.w / s + 0.5);
-        o.h = (int)(r.h / s + 0.5);
-        return o;
-    }
-
-    // 读 24/32 位 BMP：注意每行 4 字节对齐、自底向上、逐字节拼
-    bool loadBMP(const char* path, ColorImage& out)
-    {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-
-        unsigned char fh[14], ih[40];
-        f.read((char*)fh, 14);
-        f.read((char*)ih, 40);
-        if (!f) return false;
-        if (fh[0] != 'B' || fh[1] != 'M') return false;
-
-        auto rd32 = [](const unsigned char* p) -> unsigned int {
-            return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
-                | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
-            };
-
-        int dataOff = (int)rd32(fh + 10);
-        int w = (int)rd32(ih + 4);
-        int h = (int)rd32(ih + 8);
-        int bpp = (int)ih[14] | ((int)ih[15] << 8);
-        int compression = (int)rd32(ih + 16);
-
-        if (w <= 0 || h == 0) return false;
-        if (bpp != 24 && bpp != 32) return false;
-        if (compression != 0) return false;
-
-        bool topDown = (h < 0);
-        if (h < 0) h = -h;
-
-        int bytesPerPixel = bpp / 8;
-        int rowSize = ((w * bytesPerPixel) + 3) & ~3;
-
-        out.width = w; out.height = h;
-        out.data.resize((size_t)w * h * 3);
-
-        f.seekg(dataOff, std::ios::beg);
-        if (!f) return false;
-
-        std::vector<unsigned char> row(rowSize);
-        for (int y = 0; y < h; ++y) {
-            f.read((char*)row.data(), rowSize);
-            if (!f) return false;
-            int ty = topDown ? y : (h - 1 - y);
-            unsigned char* dst = &out.data[(size_t)ty * w * 3];
-            for (int x = 0; x < w; ++x) {
-                dst[x * 3] = row[x * bytesPerPixel];
-                dst[x * 3 + 1] = row[x * bytesPerPixel + 1];
-                dst[x * 3 + 2] = row[x * bytesPerPixel + 2];
-            }
-        }
-        return true;
-    }
-
-    // 存 24 位 BMP（灰度图写成三个通道相同的值）
-    bool saveBMP(const char* path, const Image& src)
-    {
-        if (src.width <= 0 || src.height <= 0) return false;
-
-        int rowSize = ((src.width * 3) + 3) & ~3;
-        int dataSize = rowSize * src.height;
-        int fileSize = 54 + dataSize;
-
-        std::ofstream f(path, std::ios::binary);
-        if (!f) return false;
-
-        auto wr16 = [&f](unsigned int v) {
-            unsigned char b[2] = { (unsigned char)(v & 255), (unsigned char)((v >> 8) & 255) };
-            f.write((const char*)b, 2);
-            };
-        auto wr32 = [&f](unsigned int v) {
-            unsigned char b[4] = { (unsigned char)(v & 255), (unsigned char)((v >> 8) & 255),
-                                   (unsigned char)((v >> 16) & 255), (unsigned char)((v >> 24) & 255) };
-            f.write((const char*)b, 4);
-            };
-
-        f.write("BM", 2);
-        wr32((unsigned int)fileSize);
-        wr16(0); wr16(0);
-        wr32(54);
-
-        wr32(40);
-        wr32((unsigned int)src.width);
-        wr32((unsigned int)src.height);   // 正数 = 自底向上
-        wr16(1);
-        wr16(24);
-        wr32(0);
-        wr32((unsigned int)dataSize);
-        wr32(0); wr32(0); wr32(0); wr32(0);
-
-        for (int y = src.height - 1; y >= 0; --y) {
-            for (int x = 0; x < src.width; ++x) {
-                unsigned char v = src.data[(size_t)y * src.width + x];
-                f.write((const char*)&v, 1);
-                f.write((const char*)&v, 1);
-                f.write((const char*)&v, 1);
-            }
-            char z = 0;
-            for (int i = 0; i < rowSize - src.width * 3; ++i) f.write(&z, 1);
-        }
-        return true;
-    }
-
-       //结构件
-    Pyramid buildPyramid(const Image& src)
-    {
-        Pyramid p;
-        p.L[0] = src;
-        p.L[1] = downsample(src, 2);
-        p.L[2] = downsample(p.L[1], 2);
-        return p;
-    }
-
-    IntegralImage Integral(const Image& src)
-    {
-        IntegralImage ii;
-        ii.width = src.width; ii.height = src.height;
-        int w = src.width + 1, h = src.height + 1;
-        ii.sum.assign((size_t)w * h, 0);
-
-        for (int y = 0; y < src.height; ++y) {
-            int64_t rowSum = 0;
-            for (int x = 0; x < src.width; ++x) {
-                rowSum += src.data[(size_t)y * src.width + x];
-                ii.sum[(size_t)(y + 1) * w + (x + 1)] =
-                    ii.sum[(size_t)y * w + (x + 1)] + rowSum;
-            }
-        }
-        return ii;
-    }
-
-    // 任意矩形求和：4 次加减，O(1)
-    int64_t rectSum(const IntegralImage& ii, const Rect& r)
-    {
-        int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
-        int x1 = std::min(ii.width, r.x + r.w);
-        int y1 = std::min(ii.height, r.y + r.h);
-        if (x1 <= x0 || y1 <= y0) return 0;
-
-        int w = ii.width + 1;
-        return ii.sum[(size_t)y1 * w + x1]
-            - ii.sum[(size_t)y0 * w + x1]
-            - ii.sum[(size_t)y1 * w + x0]
-            + ii.sum[(size_t)y0 * w + x0];
-    }
-
-    //可选
-    Image gammaLUT(const Image& src, double gamma)
-    {
-        Image out;
-        if (src.width <= 0 || src.height <= 0) return out;
-        if (gamma <= 0.0) gamma = 1.0;
-
-        unsigned char lut[256];
-        for (int i = 0; i < 256; ++i)
-            lut[i] = (unsigned char)(255.0 * std::pow(i / 255.0, 1.0 / gamma) + 0.5);
-
-        out.width = src.width; out.height = src.height;
-        out.data.resize(src.data.size());
-        for (size_t i = 0; i < src.data.size(); ++i)
-            out.data[i] = lut[src.data[i]];
-        return out;
-    }
 }  // namespace tt
