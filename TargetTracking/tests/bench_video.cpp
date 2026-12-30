@@ -90,6 +90,8 @@ struct AnomalyTracker {
     bool hasLastTrack = false;
     double lastTrackCx = 0.0;
     double lastTrackCy = 0.0;
+    int preCoastW = 0;
+    int preCoastH = 0;
     int lostGap = 0;
     bool inAllSeg = false;
 };
@@ -321,6 +323,8 @@ void recordAllSegmentsAndAnomalies(int frameIdx, uint8_t state, double score,
         trk.hasLastTrack = true;
         trk.lastTrackCx = cx;
         trk.lastTrackCy = cy;
+        trk.preCoastW = workBox.w;
+        trk.preCoastH = workBox.h;
         trk.lostGap = 0;
         if (!trk.inAllSeg) {
             st.allAcceptSegs.push_back(AcceptSegment{frameIdx, frameIdx, score, origBox});
@@ -333,9 +337,15 @@ void recordAllSegmentsAndAnomalies(int frameIdx, uint8_t state, double score,
     } else {
         trk.inAllSeg = false;
         if (state == 2) {
-            if (std::min(workBox.w, workBox.h) < 24) ++st.coastShrinkCount;
+            if (trk.preCoastW > 0 && trk.preCoastH > 0 &&
+                (static_cast<float>(workBox.w) < 0.80f * static_cast<float>(trk.preCoastW) ||
+                 static_cast<float>(workBox.h) < 0.80f * static_cast<float>(trk.preCoastH))) {
+                ++st.coastShrinkCount;
+            }
             trk.lostGap = 0;
         } else {
+            trk.preCoastW = 0;
+            trk.preCoastH = 0;
             ++trk.lostGap;
         }
     }
@@ -355,7 +365,7 @@ double computeRectIoU(const tt::Rect& a, const tt::Rect& b) {
     return (uni > 0.0) ? (inter / uni) : 0.0;
 }
 
-// 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围（含大模板 0.35/0.42 下探）
+// 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围（含低尺度 0.35/0.42 与高尺度 1.65/1.85）
 void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float initGyRatio) {
     NccDetector::Config dcfg;
     const bool useExtraLow = (std::min(templDs.width, templDs.height) >= 36);
@@ -364,11 +374,16 @@ void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float i
     for (double s = dcfg.minScale; s <= dcfg.maxScale + 1e-6; s += dcfg.coarseScaleStep) {
         scales.push_back(s);
     }
+    scales.push_back(1.65);
+    scales.push_back(1.85);
+    const int workFrameW = (cfg.ds > 0) ? (cfg.videoW / cfg.ds) : cfg.videoW;
+    const int workFrameH = (cfg.ds > 0) ? (cfg.videoH / cfg.ds) : cfg.videoH;
     int minW = 0, minH = 0, maxW = 0, maxH = 0;
     for (double s : scales) {
         int sw = static_cast<int>(std::lround(templDs.width * s));
         int sh = static_cast<int>(std::lround(templDs.height * s));
         if (std::min(sw, sh) < dcfg.minTemplateDim) continue;
+        if (workFrameW > 0 && workFrameH > 0 && (sw > workFrameW || sh > workFrameH)) continue;
         if (minW == 0) { minW = sw; minH = sh; }
         maxW = sw;
         maxH = sh;
@@ -384,7 +399,7 @@ void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float i
               << "pyramid_cover_orig=" << minW * cfg.ds << "x" << minH * cfg.ds
               << " .. " << maxW * cfg.ds << "x" << maxH * cfg.ds
               << " (scales " << (useExtraLow ? "0.35/0.42+" : "")
-              << "0.50..1.50 step 0.05, minDim=" << dcfg.minTemplateDim << ")\n";
+              << "0.50..1.50+1.65/1.85, minDim=" << dcfg.minTemplateDim << ")\n";
 }
 
 // 打印关键帧 Top-5 候选分项表及非重叠主次峰差值

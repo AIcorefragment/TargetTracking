@@ -96,18 +96,6 @@ private:
     std::vector<float> initHog_;
     std::vector<float> rawHog_;
 
-    // 轻量 BGR 色度侧信道（仅调用方显式传入有效 3 通道 BGR 缓冲时启用）
-    bool hasColorTempl_ = false;
-    bool colorTemplSplit_ = false;
-    bool colorTemplTopValid_ = false;
-    bool colorTemplBotValid_ = false;
-    std::array<float, 64> colorTemplHistTop_{};
-    std::array<float, 64> colorTemplHistBot_{};
-    const unsigned char* colorFramePtr_ = nullptr;
-    int colorFrameW_ = 0;
-    int colorFrameH_ = 0;
-    int colorFrameStride_ = 0;
-
     // Phase 2 双引擎（DCF/DSST 局部高速跟踪 + LCT 验身 + 多视角原型库）
     tt::DcfCore dcf_;
     bool dcfActive_ = false;
@@ -169,17 +157,13 @@ private:
                        std::vector<tt::BBox>& candidates,
                        std::vector<tt::BBox>* diagAllRanked = nullptr) const;
     static float computeGyRatio(const tt::Image& img);
-    static bool computeRgHist(const unsigned char* bgr, int imgW, int imgH, int stride,
-                              const tt::Rect& rect, std::array<float, 64>& hist);
-    static float bhattacharyyaCoeff(const std::array<float, 64>& a, const std::array<float, 64>& b);
-    float computeColorSimilarity(const tt::Rect& frameBox, int frameW, int frameH) const;
-    static bool isVerticalPillarLike(const tt::Image& frame, const tt::Rect& rect);
+    static void applyMarginGate(std::vector<tt::BBox>& ranked);
     void recordFullScanDiag(const tt::Image& baseImg, const tt::Rect& region,
                             int frameW, int frameH,
                             const std::vector<tt::BBox>& diagRanked,
                             const std::vector<Candidate>& coarseCands) const;
-    static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame);
-    bool isDuplicateFrame(const tt::Image& frame);
+    static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame, const tt::Rect& roi);
+    bool isDuplicateFrame(const tt::Image& frame, const tt::Rect& roi);
     double bestPrototypeHogSim(const std::vector<float>& hog) const;
     void verifyDcfAgainstInit(const tt::Image& frame, const tt::Rect& box,
                               double& verifyHogInit, double& verifyNccInit) const;

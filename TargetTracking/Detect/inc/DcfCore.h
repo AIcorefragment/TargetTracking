@@ -34,6 +34,8 @@ class DcfCore {
 public:
     explicit DcfCore(const DcfConfig& cfg = {});
     bool init(const Image& frame, const Rect& initBox);
+    DcfOutput detect(const Image& frame);
+    void learn();
     DcfOutput update(const Image& frame);
     void reset();
     bool initialized() const { return initialized_; }
@@ -50,6 +52,9 @@ private:
     float vx_ = 0.0f, vy_ = 0.0f;
     float lastPeak_ = 0.0f, lastApce_ = 0.0f;
     bool lastUpdated_ = false;
+    bool pendingLearn_ = false;
+    float pendingOldCx_ = 0.0f, pendingOldCy_ = 0.0f;
+    float pendingPeak_ = 0.0f, pendingApce_ = 0.0f;
 
     int gridW_ = 16, gridH_ = 32;
     int sampleW_ = 64, sampleH_ = 128;
@@ -89,11 +94,13 @@ private:
                            float& outDx, float& outDy, float& outPeak, float& outApce);
     void detectTranslation(const Image& frame, float& outEvalCx, float& outEvalCy,
                            float& outDx, float& outDy, float& outPeak, float& outApce);
+    void applyTranslationLearn(bool firstFrame);
     void updateTranslationModel(const Image& frame, bool firstFrame);
 
     void initScaleFilter(const Image& frame);
     void extractScaleFeatures(const Image& frame);
     float detectScale(const Image& frame);
+    void applyScaleLearn(bool firstFrame);
     void updateScaleModel(const Image& frame, bool firstFrame);
 
     Rect makeCurrentBox() const;

@@ -1,8 +1,7 @@
 #include "StubTracker.h"
 #include <algorithm>	// [Lead fix] 用于 std::max / std::clamp
 #include <cmath>
-using namespace tt;
-using namespace std;
+// [Lead fix] 移除 using namespace，统一显式使用 tt:: 与 std:: 限定名
 
 
 
@@ -48,37 +47,10 @@ void StubTracker::setLostFrames(int frames)
 	lostFrames_ = frames;
 }
 
+// [Lead fix] 保留空壳以满足头声明，不再使用旧 3 帧 box_history_ 均值覆写卡尔曼
 void StubTracker::addBox(const tt::Rect& rect)
 {
-	box_history_[box_next_] = rect;   //box_next_是指下一个放置框的索引
-	box_next_ = (box_next_ + 1) % 3;  //环形缓冲：使得始终在0、1、2位置依次放框，然后覆盖掉最旧的一个框
-
-	if (box_count_ < 3) //这里是为了防止一开始两帧只有1或2个有效框时，后面求平均不能直接除以三
-	{
-		box_count_++;
-	}
-
-	if (box_count_ <= 0)
-	{
-		return;
-	}
-
-	int sumX = 0;
-	int sumY = 0;
-	int sumW = 0;
-	int sumH = 0;
-
-	for (int i = 0;i < box_count_;i++) //求和
-	{
-		sumX += box_history_[i].x;
-		sumY += box_history_[i].y;
-		sumW += box_history_[i].w;
-		sumH += box_history_[i].h;
-	}
-	last_.rect.x = sumX / box_count_;  //求平均，作为更新
-	last_.rect.y = sumY / box_count_;
-	last_.rect.w = sumW / box_count_;
-	last_.rect.h = sumH / box_count_;
+	(void)rect;
 }
 
 void StubTracker::resetKalman(const tt::Rect& rect)
@@ -172,7 +144,7 @@ void StubTracker::predictKalman()
 	}
 }
 
-Rect StubTracker::predictSearchRegion() const {
+tt::Rect StubTracker::predictSearchRegion() const {
 	if (last_.state == 0 || last_.rect.w <= 0 || last_.rect.h <= 0)   //还没有目标，或者上一帧丢了：全图搜索
 	{
 		return{ 0,0,width_,height_ };
@@ -510,8 +482,8 @@ const tt::BBox* StubTracker::selectBestCandidate(const std::vector<tt::BBox>& ca
 	if (isLost)
 	{
 		// 短时 LOST(<=30帧) 仅在走廊与尺度门控内择优，超过 30 帧放开全图重捕
-		const BBox* best = nullptr;
-		for (const BBox& c : candidates)
+		const tt::BBox* best = nullptr;
+		for (const tt::BBox& c : candidates)
 		{
 			if (!passesShortLostGate(c.rect, true)) continue;
 			if (!best || c.score > best->score) best = &c;
@@ -525,9 +497,9 @@ const tt::BBox* StubTracker::selectBestCandidate(const std::vector<tt::BBox>& ca
 	const double predCx = kf_initialized_ ? kf_x_[0] : lastTrackCx_;
 	const double predCy = kf_initialized_ ? kf_x_[1] : lastTrackCy_;
 
-	const BBox* best = &candidates[0];
+	const tt::BBox* best = &candidates[0];
 	double bestCost = -1e9;
-	for (const BBox& c : candidates)
+	for (const tt::BBox& c : candidates)
 	{
 		double cost = c.score;
 		const double cx = c.rect.x + c.rect.w * 0.5;
@@ -609,13 +581,12 @@ void StubTracker::lockTarget(const tt::Rect& candRect, double rawScore)
 	high_run_ = 0;
 }
 
-// [Lead fix] LOST 重捕逻辑：首次单帧锁定；丢失后遍历全部 Top-K 做连续 2 帧空间一致+短时门控确认
+// [Lead fix] LOST 重捕逻辑：首次单帧锁定；丢失后 3 帧窗口内容忍 1 帧空档完成 2 次空间与面积一致确认（复用 mid_run_ 记空档）
 void StubTracker::handleReacquire(const std::vector<tt::BBox>& candidates)
 {
 	if (!hasTrackedOnce_)
 	{
-		// 首次初始化（如第 0 帧）保持单帧立即锁定
-		const BBox* best = selectBestCandidate(candidates, true);
+		const tt::BBox* best = selectBestCandidate(candidates, true);
 		if (best && best->score >= highThreshold_)
 		{
 			lockTarget(best->rect, best->score);
@@ -629,9 +600,8 @@ void StubTracker::handleReacquire(const std::vector<tt::BBox>& candidates)
 
 	if (hasPendingReacq_)
 	{
-		// 遍历当前帧全部 Top-K 候选，寻找与 pendingCand_ 连贯且满足尺度门控的最高分候选
-		const BBox* confirmed = nullptr;
-		for (const BBox& c : candidates)
+		const tt::BBox* confirmed = nullptr;
+		for (const tt::BBox& c : candidates)
 		{
 			if (c.score < highThreshold_) continue;
 			if (!isSpatiallyConsistent(pendingCand_, c.rect)) continue;
@@ -645,23 +615,29 @@ void StubTracker::handleReacquire(const std::vector<tt::BBox>& candidates)
 		}
 	}
 
-	// 未确认则从符合门控且达高分的最佳候选更新暂存框，无合格候选则清空暂存
-	const BBox* bestGated = selectBestCandidate(candidates, true);
+	const tt::BBox* bestGated = selectBestCandidate(candidates, true);
 	if (bestGated && bestGated->score >= highThreshold_)
 	{
 		pendingCand_ = bestGated->rect;
 		hasPendingReacq_ = true;
+		mid_run_ = 0;
+	}
+	else if (hasPendingReacq_ && mid_run_ == 0)
+	{
+		// [Lead fix] 容忍 1 帧空档，保留 pendingCand_ 供下一帧（3 帧窗口第 3 帧）完成确认
+		mid_run_ = 1;
 	}
 	else
 	{
 		hasPendingReacq_ = false;
+		mid_run_ = 0;
 	}
 	has_smoothed_ = false;
 	last_.state = 0;
 	++lostStreak_;
 }
 
-// [Lead fix] 已跟踪/滑行态双阈值转移，向 updateKalman 传入 rawScore 并在切入 COAST 时冻结宽高
+// [Lead fix] 已跟踪/滑行态双阈值转移：仅在高置信帧（rawScore >= highThreshold_）调用 recordTrackedBox() 防漂移拉偏圆心
 void StubTracker::updateTrackedState(const tt::Rect& bestRect, double rawScore)
 {
 	if (smoothed_score_ >= highThreshold_)
@@ -676,14 +652,17 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect, double rawScore)
 		}
 		updateKalman(bestRect, rawScore);
 		applyKalmanToLastRect();
-		recordTrackedBox();
+		if (rawScore >= highThreshold_)
+		{
+			recordTrackedBox();
+		}
 		last_.state = 1;
 		lostStreak_ = 0;
 		return;
 	}
 	if (smoothed_score_ > lowThreshold_)
 	{
-		// [Lead fix] 中分累加 low_run_ 防滑行死锁；state==1 维持期同步更新卡尔曼与尺寸
+		// [Lead fix] 中分维持期不再调用 recordTrackedBox()，防止漂移帧拉偏 LOST 短时走廊圆心
 		mid_run_++;
 		low_run_++;
 		high_run_ = 0;
@@ -691,7 +670,6 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect, double rawScore)
 		{
 			updateKalman(bestRect, rawScore);
 			applyKalmanToLastRect();
-			recordTrackedBox();
 			last_.state = 1;
 			lostStreak_ = 0;
 		}
@@ -706,7 +684,7 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect, double rawScore)
 	else enterCoast();
 }
 
-void StubTracker::update(const vector<BBox>& candidates){
+void StubTracker::update(const std::vector<tt::BBox>& candidates){
 	if (kf_initialized_)
 	{
 		// [Lead fix] COAST 态每帧衰减平移速度 0.85 并冻结宽高速度与尺寸，防止飘框与缩框
@@ -723,9 +701,16 @@ void StubTracker::update(const vector<BBox>& candidates){
 	//没有候选:先coast，连续 lostFrames_ 帧才 lost
 	if (candidates.empty())
 	{
-		// [Lead fix] 已处于 LOST 状态时收到空候选必须保持 LOST 并清零暂存重捕框
+		// [Lead fix] 已处于 LOST 状态收到空候选时，若存在 pendingCand_ 则容忍 1 帧空档，否则清零保持 LOST
 		if (last_.state == 0)
 		{
+			if (hasPendingReacq_ && mid_run_ == 0)
+			{
+				mid_run_ = 1;
+				has_smoothed_ = false;
+				++lostStreak_;
+				return;
+			}
 			resetToLost();
 			return;
 		}
@@ -739,7 +724,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 		return;
 	}
 
-	// [Lead fix] LOST->TRACKING 重捕分支：遍历全部 Top-K 候选做门控与连续 2 帧确认
+	// [Lead fix] LOST->TRACKING 重捕分支：遍历全部 Top-K 候选做门控与 3 帧窗口 2 次确认
 	if (last_.state == 0 || last_.rect.w <= 0 || last_.rect.h <= 0)
 	{
 		handleReacquire(candidates);
@@ -747,7 +732,7 @@ void StubTracker::update(const vector<BBox>& candidates){
 	}
 
 	// [Lead fix] 已跟踪/滑行态按联合代价关联选出最优候选
-	const BBox* best = selectBestCandidate(candidates, false);
+	const tt::BBox* best = selectBestCandidate(candidates, false);
 	if (!best)
 	{
 		resetToLost();
@@ -762,6 +747,6 @@ void StubTracker::update(const vector<BBox>& candidates){
 	updateTrackedState(best->rect, rawScore);
 }
 
-TrackResult StubTracker::result()const {
+tt::TrackResult StubTracker::result()const {
 	return last_;
 }
