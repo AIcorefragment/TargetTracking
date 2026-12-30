@@ -21,7 +21,9 @@
   <ItemGroup>
     <ClInclude Include="App\inc\Pipeline.h" />
     <ClInclude Include="Core\inc\Types.h" />
+    <ClInclude Include="Detect\inc\DcfCore.h" />
     <ClInclude Include="Detect\inc\Detector.h" />
+    <ClInclude Include="Detect\inc\Fft2d.h" />
     <ClInclude Include="Detect\inc\ImageOps.h" />
     <ClInclude Include="Detect\inc\IntegralImage.h" />
     <ClInclude Include="Detect\inc\NccDetector.h" />
@@ -34,6 +36,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp" />
+    <ClCompile Include="Detect\src\DcfCore.cpp" />
+    <ClCompile Include="Detect\src\Fft2d.cpp" />
     <ClCompile Include="Detect\src\ImageOps.cpp" />
     <ClCompile Include="Detect\src\IntegralImage.cpp" />
     <ClCompile Include="Detect\src\NccDetector.cpp" />

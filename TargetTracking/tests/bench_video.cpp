@@ -56,10 +56,11 @@ struct BenchStats {
     int maxAcceptStreak = 0;
     int initAcceptFrames = 0;
     int lostToCoastCount = 0;
-    int updateOk = 0;
-    int updateReject = 0;
-    int switchLastGoodCount = 0;
-    int resetInitCount = 0;
+    int stateFlips = 0;
+    bool hasCoastBox = false;
+    int coastMinWorkDim = 0;
+    int coastMinOrigW = 0;
+    int coastMinOrigH = 0;
     int localCount = 0;
     int fullCount = 0;
     double localTotalMs = 0.0;
@@ -70,6 +71,21 @@ struct BenchStats {
     int lateFalseLockY210 = 0;
     double lateMaxScore = 0.0;
     std::vector<AcceptSegment> lateAcceptSegs;
+    std::vector<AcceptSegment> allAcceptSegs;
+    int trackJumpCount = 0;
+    int shortLostJumpCount = 0;
+    int coastShrinkCount = 0;
+    int dupSkips = 0;
+};
+
+// 全程段落与异常跳变跟踪状态
+struct AnomalyTracker {
+    int prevState = -1;
+    bool hasLastTrack = false;
+    double lastTrackCx = 0.0;
+    double lastTrackCy = 0.0;
+    int lostGap = 0;
+    bool inAllSeg = false;
 };
 
 // 每 20 帧抽样记录
@@ -81,54 +97,6 @@ struct SampleRow {
     tt::Rect box{};
     double ms = 0.0;
 };
-
-// C++20 概念：兼容检测器并行新增的快照更新与交替回滚接口
-template <typename T>
-concept HasSnapshotUpdate = requires(T& det, const tt::Image& img, const tt::Rect& box,
-                                     double a, double b, bool snap) {
-    det.updateTemplate(img, box, a, b, snap);
-};
-
-template <typename T>
-concept HasUseLastGoodTemplate = requires(T& det) {
-    det.useLastGoodTemplate();
-};
-
-template <typename T>
-concept HasResetToInitTemplate = requires(T& det) {
-    det.resetToInitTemplate();
-};
-
-template <typename Detector>
-bool tryUpdateTemplate(Detector& det, const tt::Image& frame, const tt::Rect& box,
-                       double alpha, double beta, bool saveSnapshot) {
-    // 优先调用带高分快照保存的新签名，旧签名自动降级兼容
-    if constexpr (HasSnapshotUpdate<Detector>) {
-        return det.updateTemplate(frame, box, alpha, beta, saveSnapshot);
-    } else {
-        (void)saveSnapshot;
-        return det.updateTemplate(frame, box, alpha, beta);
-    }
-}
-
-template <typename Detector>
-bool tryUseLastGoodTemplate(Detector& det) {
-    if constexpr (HasUseLastGoodTemplate<Detector>) {
-        return det.useLastGoodTemplate();
-    } else {
-        return false;
-    }
-}
-
-template <typename Detector>
-bool tryResetToInitTemplate(Detector& det) {
-    if constexpr (HasResetToInitTemplate<Detector>) {
-        det.resetToInitTemplate();
-        return true;
-    } else {
-        return false;
-    }
-}
 
 // 包装检测器，记录每帧搜索窗口与最高分（不修改核心类接口）
 class LoggingDetector : public IDetector {
@@ -261,17 +229,18 @@ bool parseArgs(int argc, char* argv[], BenchConfig& cfg) {
     return true;
 }
 
-// 累计单帧全局状态、耗时、初始连续 accept 段与 LOST->COAST 幽灵跳变
-void recordFrameState(uint8_t state, bool isFull, double ms, BenchStats& st,
-                      int& prevState, bool& inInitAccept, int& curAcceptStreak, int& lostStreak) {
+// 累计单帧全局状态、耗时、状态翻转、COAST 最小框与 LOST->COAST 幽灵跳变
+void recordFrameState(uint8_t state, bool isFull, double ms, const tt::Rect& workBox,
+                      const tt::Rect& origBox, BenchStats& st, int& prevState,
+                      bool& inInitAccept, int& curAcceptStreak) {
     if (isFull) { ++st.fullCount; st.fullTotalMs += ms; }
     else { ++st.localCount; st.localTotalMs += ms; }
 
-    // 统计上一帧 LOST(0) 却直接跳回 COAST(2) 的异常跳变
+    // 统计状态翻转次数及 LOST(0) -> COAST(2) 幽灵跳变
+    if (prevState != -1 && prevState != static_cast<int>(state)) ++st.stateFlips;
     if (prevState == 0 && state == 2) ++st.lostToCoastCount;
     prevState = static_cast<int>(state);
 
-    // 统计从第 0 帧起的初始连续 accept 长度
     if (inInitAccept) {
         if (state == 1) ++st.initAcceptFrames;
         else inInitAccept = false;
@@ -281,15 +250,19 @@ void recordFrameState(uint8_t state, bool isFull, double ms, BenchStats& st,
         ++st.acceptFrames;
         ++curAcceptStreak;
         st.maxAcceptStreak = std::max(st.maxAcceptStreak, curAcceptStreak);
-        lostStreak = 0;
     } else if (state == 2) {
         ++st.coastFrames;
         curAcceptStreak = 0;
-        lostStreak = 0;
+        int workMin = std::min(workBox.w, workBox.h);
+        if (!st.hasCoastBox || workMin < st.coastMinWorkDim) {
+            st.hasCoastBox = true;
+            st.coastMinWorkDim = workMin;
+            st.coastMinOrigW = origBox.w;
+            st.coastMinOrigH = origBox.h;
+        }
     } else {
         ++st.lostFrames;
         curAcceptStreak = 0;
-        ++lostStreak;
     }
 }
 
@@ -320,26 +293,44 @@ void recordLateFrame(int frameIdx, uint8_t state, double score, const tt::Rect& 
     }
 }
 
-// 在线模板维护：高分保存快照，连续 LOST 每 15 帧在最近快照与初始模板间交替切换
-void maintainTemplate(const BenchConfig& cfg, NccDetector& detector, const tt::Image& small,
-                      const tt::TrackResult& r, double topScore, int lostStreak, BenchStats& st) {
-    if (cfg.noUpdate) return;
-    if (r.state == 1 && topScore >= 0.55) {
-        bool ok = tryUpdateTemplate(detector, small, r.rect, cfg.alpha, cfg.beta, topScore >= 0.70);
-        ok ? ++st.updateOk : ++st.updateReject;
-    }
-    if (lostStreak > 0 && lostStreak % 15 == 0) {
-        // 奇数次（15/45...）切回最近高分快照，若无快照则兜底回滚初始模板；偶数次（30/60...）回滚初始模板
-        bool oddCycle = ((lostStreak / 15) % 2 == 1);
-        if (oddCycle && tryUseLastGoodTemplate(detector)) {
-            ++st.switchLastGoodCount;
-        } else if (tryResetToInitTemplate(detector)) {
-            ++st.resetInitCount;
+// 记录全片 state==1 连续段落与 4 项逐帧异常计数（不含 dup_skips）
+void recordAllSegmentsAndAnomalies(int frameIdx, uint8_t state, double score,
+                                   const tt::Rect& workBox, const tt::Rect& origBox,
+                                   BenchStats& st, AnomalyTracker& trk) {
+    const double cx = origBox.x + origBox.w * 0.5;
+    const double cy = origBox.y + origBox.h * 0.5;
+    if (state == 1) {
+        if (trk.prevState == 1 && trk.hasLastTrack && std::hypot(cx - trk.lastTrackCx, cy - trk.lastTrackCy) > 200.0) {
+            ++st.trackJumpCount;
+        } else if (trk.prevState == 0 && trk.hasLastTrack && trk.lostGap <= 30 &&
+                   std::hypot(cx - trk.lastTrackCx, cy - trk.lastTrackCy) > 300.0) {
+            ++st.shortLostJumpCount;
+        }
+        trk.hasLastTrack = true;
+        trk.lastTrackCx = cx;
+        trk.lastTrackCy = cy;
+        trk.lostGap = 0;
+        if (!trk.inAllSeg) {
+            st.allAcceptSegs.push_back(AcceptSegment{frameIdx, frameIdx, score, origBox});
+            trk.inAllSeg = true;
+        } else {
+            auto& seg = st.allAcceptSegs.back();
+            seg.endFrame = frameIdx;
+            if (score > seg.maxScore) { seg.maxScore = score; seg.repBox = origBox; }
+        }
+    } else {
+        trk.inAllSeg = false;
+        if (state == 2) {
+            if (std::min(workBox.w, workBox.h) < 24) ++st.coastShrinkCount;
+            trk.lostGap = 0;
+        } else {
+            ++trk.lostGap;
         }
     }
+    trk.prevState = static_cast<int>(state);
 }
 
-// 逐帧运行检测与跟踪流水线，收集统计与抽样
+// 逐帧运行检测与跟踪流水线，由 syncTrackState 驱动双引擎与原型库
 BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt::Image& templ,
                         std::vector<SampleRow>& samples) {
     NccDetector detector;
@@ -356,8 +347,9 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
     pipeline.setTracker(&tracker);
 
     BenchStats st;
-    int prevState = -1, curAcceptStreak = 0, lostStreak = 0;
+    int prevState = -1, curAcceptStreak = 0;
     bool inInitAccept = true, inLateSeg = false;
+    AnomalyTracker anomalyTrk;
     cv::Mat frame;
 
     while ((cfg.maxFrames <= 0 || st.totalFrames < cfg.maxFrames) && cap.read(frame)) {
@@ -366,11 +358,15 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
         tt::TrackResult r = pipeline.process(small);
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
+        if (!cfg.noUpdate) {
+            detector.syncTrackState(small, r.rect, static_cast<int>(r.state));
+        }
+
         bool isFull = (logged.lastRegion.w == small.width && logged.lastRegion.h == small.height);
         tt::Rect origBox{r.rect.x * cfg.ds, r.rect.y * cfg.ds, r.rect.w * cfg.ds, r.rect.h * cfg.ds};
-        recordFrameState(r.state, isFull, ms, st, prevState, inInitAccept, curAcceptStreak, lostStreak);
+        recordFrameState(r.state, isFull, ms, r.rect, origBox, st, prevState, inInitAccept, curAcceptStreak);
         recordLateFrame(st.totalFrames, r.state, logged.lastTopScore, origBox, st, inLateSeg);
-        maintainTemplate(cfg, detector, small, r, logged.lastTopScore, lostStreak, st);
+        recordAllSegmentsAndAnomalies(st.totalFrames, r.state, logged.lastTopScore, r.rect, origBox, st, anomalyTrk);
 
         // 每 20 帧记录一次原视频尺度坐标与最高分
         if (st.totalFrames % 20 == 0) {
@@ -378,7 +374,29 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
         }
         ++st.totalFrames;
     }
+    st.dupSkips = detector.duplicateSkipCount();
     return st;
+}
+
+// 输出全片所有 state == 1 连续段落清单及 5 项结构化异常计数
+void printTrajectoryReport(const BenchStats& st) {
+    std::cout << "=== All Accept Segments (f0..end) ===\n";
+    if (st.allAcceptSegs.empty()) {
+        std::cout << "  (none)\n";
+    } else {
+        for (const auto& seg : st.allAcceptSegs) {
+            int len = seg.endFrame - seg.startFrame + 1;
+            std::cout << "  SEG [" << seg.startFrame << ".." << seg.endFrame << "] len=" << len
+                      << " rep=(" << seg.repBox.x << "," << seg.repBox.y << ","
+                      << seg.repBox.w << "x" << seg.repBox.h << ") max="
+                      << std::fixed << std::setprecision(3) << seg.maxScore << "\n";
+        }
+    }
+    std::cout << "Anomalies: track_jump=" << st.trackJumpCount
+              << " short_lost_jump=" << st.shortLostJumpCount
+              << " coast_shrink=" << st.coastShrinkCount
+              << " late_y210=" << st.lateFalseLockY210
+              << " dup_skips=" << st.dupSkips << "\n\n";
 }
 
 // 输出后半段（f >= 200）详细统计与全部 state == 1 段落摘要
@@ -429,12 +447,20 @@ void printSummary(const BenchConfig& cfg, const BenchStats& st, const std::vecto
     std::cout << "Init accept streak         | " << st.initAcceptFrames
               << (st.initAcceptFrames > 0 ? " (f0..f" + std::to_string(st.initAcceptFrames - 1) + ")" : " (none)") << "\n";
     std::cout << "Longest accept streak      | " << st.maxAcceptStreak << "\n";
+    double flipsPer100 = (st.totalFrames > 0) ? (100.0 * st.stateFlips / st.totalFrames) : 0.0;
+    std::cout << "State flips                | " << st.stateFlips
+              << " (state_flips_per_100=" << flipsPer100 << ")\n";
+    if (st.hasCoastBox) {
+        std::cout << "Coast min box              | work_min_dim=" << st.coastMinWorkDim
+                  << " px, orig_min=" << st.coastMinOrigW << "x" << st.coastMinOrigH << "\n";
+    } else {
+        std::cout << "Coast min box              | N/A\n";
+    }
     std::cout << "Ghost LOST->COAST count    | " << st.lostToCoastCount << "\n";
-    std::cout << "Template update ok/reject  | " << st.updateOk << " / " << st.updateReject << "\n";
-    std::cout << "Switch lastGood / init     | " << st.switchLastGoodCount << " / " << st.resetInitCount << "\n";
     std::cout << "Local search avg time      | " << avg(st.localTotalMs, st.localCount) << " ms (n=" << st.localCount << ")\n";
     std::cout << "Full search avg time       | " << avg(st.fullTotalMs, st.fullCount) << " ms (n=" << st.fullCount << ")\n\n";
 
+    printTrajectoryReport(st);
     printLateSummary(st);
 
     std::cout << "=== Per-20-Frame Samples ===\n";

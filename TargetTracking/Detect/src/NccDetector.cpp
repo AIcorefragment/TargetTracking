@@ -47,8 +47,15 @@ void NccDetector::setTemplate(const Image& templ) {
     lastGoodTempl_ = {};
     initHog_.clear();
     rawHog_.clear();
+    prototypes_.clear();
+    protoNextSlot_ = 1;
+    latestProtoSlot_ = 0;
+    lostScanCount_ = 0;
+    usingInitCoarse_ = true;
+    dupSkipCount_ = 0;
     coarseScales_.clear();
     pyramidLevels_ = 1;
+    resetDcf();
 
     if (templ.width <= 0 || templ.height <= 0 ||
         templ.data.size() < static_cast<size_t>(templ.width) * static_cast<size_t>(templ.height)) {
@@ -60,16 +67,239 @@ void NccDetector::setTemplate(const Image& templ) {
     hogW_ = (templ.height >= templ.width) ? 32 : 64;
     hogH_ = (templ.height >= templ.width) ? 64 : 32;
     initHog_ = tt::detect::computeHogDescriptor(initTempl_, hogW_, hogH_);
+    if (!initHog_.empty()) {
+        // 0 号原型永久锁定初始目标，防后续多视角入库发生漂移污染
+        prototypes_.push_back(Prototype{ initTempl_, initHog_ });
+    }
     rebuildScalesFromRaw();
 }
 
-// 回滚当前工作模板至初始注册模板，防止跟丢后漂移累积
+// 重置 DCF 状态、冻结计数与 64 点重复帧指纹缓存
+void NccDetector::resetDcf() {
+    dcf_.reset();
+    dcfActive_ = false;
+    dcfStep_ = 0;
+    freezeStreak_ = 0;
+    lastVerifyHog_ = 1.0;
+    lastDcfBox_ = {};
+    lastDcfScore_ = 0.0;
+    lastDcfUpdated_ = false;
+    hasPrevSig_ = false;
+    lastFrameDup_ = false;
+}
+
+// 8x8 均匀采样 64 点轻量帧指纹（零整图拷贝，用于重复帧检测）
+std::array<unsigned char, 64> NccDetector::sampleFrameSig64(const Image& frame) {
+    std::array<unsigned char, 64> sig{};
+    for (int j = 0; j < 8; ++j) {
+        int y = std::clamp((j * frame.height) / 8 + frame.height / 16, 0, frame.height - 1);
+        for (int i = 0; i < 8; ++i) {
+            int x = std::clamp((i * frame.width) / 8 + frame.width / 16, 0, frame.width - 1);
+            sig[static_cast<size_t>(j * 8 + i)] = frame.at(x, y);
+        }
+    }
+    return sig;
+}
+
+// 判断当前帧是否与上一帧几乎完全重复（64 点平均绝对差 < 0.5）
+bool NccDetector::isDuplicateFrame(const Image& frame) {
+    auto sig = sampleFrameSig64(frame);
+    if (hasPrevSig_) {
+        int sumDiff = 0;
+        for (size_t k = 0; k < 64u; ++k) {
+            sumDiff += std::abs(static_cast<int>(sig[k]) - static_cast<int>(prevSig_[k]));
+        }
+        if (static_cast<float>(sumDiff) / 64.0f < 0.5f) {
+            return true;
+        }
+    }
+    prevSig_ = sig;
+    hasPrevSig_ = true;
+    return false;
+}
+
+// 计算候选 HOG 与多视角原型库（含工作模板 HOG）的最高去均值余弦相似度
+double NccDetector::bestPrototypeHogSim(const std::vector<float>& hog) const {
+    if (hog.empty()) return 0.0;
+    double best = -1.0;
+    bool hasRef = false;
+    for (const auto& p : prototypes_) {
+        if (p.hog.empty()) continue;
+        best = std::max(best, tt::detect::centeredCosineSimilarity(hog, p.hog));
+        hasRef = true;
+    }
+    if (!rawHog_.empty()) {
+        best = std::max(best, tt::detect::centeredCosineSimilarity(hog, rawHog_));
+        hasRef = true;
+    }
+    return hasRef ? best : 0.0;
+}
+
+// 由外部跟踪状态同步驱动 DCF 启停与多视角原型库增量维护
+void NccDetector::syncTrackState(const Image& frame, const Rect& box, int state) {
+    if (state == 0) {
+        resetDcf();
+        return;
+    }
+    if (state != 1) return;
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.data.size() < static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) ||
+        box.w <= 0 || box.h <= 0) {
+        return;
+    }
+
+    // 首次锁定或重捕确认后，用确认框初始化高速 DCF 局部引擎
+    if (!dcfActive_) {
+        lostScanCount_ = 0;
+        if (dcf_.init(frame, box)) {
+            dcfActive_ = true;
+            freezeStreak_ = 0;
+            dcfStep_ = 0;
+            lastVerifyHog_ = 1.0;
+            lastDcfBox_ = tt::detect::clampRect(box, frame.width, frame.height);
+            lastDcfScore_ = 0.85;
+            lastDcfUpdated_ = false;
+            prevSig_ = sampleFrameSig64(frame);
+            hasPrevSig_ = true;
+            lastFrameDup_ = false;
+        }
+        return;
+    }
+
+    // 非重复帧、DCF 正常更新且远离四边 >= 6px 时，按新视角条件对齐存入 1..4 号槽位
+    lostScanCount_ = 0;
+    if (!lastDcfUpdated_ || lastFrameDup_ || prototypes_.empty()) return;
+    if (box.x < 6 || box.y < 6 ||
+        static_cast<int64_t>(box.x) + box.w > static_cast<int64_t>(frame.width) - 6 ||
+        static_cast<int64_t>(box.y) + box.h > static_cast<int64_t>(frame.height) - 6) {
+        return;
+    }
+    Image patch = tt::detect::cropImage(frame, box);
+    std::vector<float> hog = tt::detect::computeHogDescriptor(patch, hogW_, hogH_);
+    if (hog.empty()) return;
+
+    double simInit = tt::detect::centeredCosineSimilarity(hog, prototypes_[0].hog);
+    double maxSim = bestPrototypeHogSim(hog);
+    if (simInit >= 0.20 && maxSim < 0.85) {
+        // 对齐缩放到初始模板尺寸，确保后续金字塔尺度范围严格一致
+        Image aligned = (patch.width == initTempl_.width && patch.height == initTempl_.height)
+            ? std::move(patch)
+            : tt::resizeBilinear(patch, initTempl_.width, initTempl_.height);
+        if (aligned.data.size() < static_cast<size_t>(initTempl_.width) * static_cast<size_t>(initTempl_.height)) {
+            return;
+        }
+        Prototype proto{ std::move(aligned), std::move(hog) };
+        if (prototypes_.size() < 5u) {
+            latestProtoSlot_ = prototypes_.size();
+            prototypes_.push_back(std::move(proto));
+        } else {
+            latestProtoSlot_ = protoNextSlot_;
+            prototypes_[protoNextSlot_] = std::move(proto);
+            protoNextSlot_ = (protoNextSlot_ >= 4u) ? 1u : (protoNextSlot_ + 1u);
+        }
+    }
+}
+
+// LOST 全图重捕期间每 15 帧在 0 号初始模板与最新多视角原型间轮换粗扫模板
+void NccDetector::maybeRotateLostCoarseTemplate() {
+    if (prototypes_.size() < 2u || latestProtoSlot_ == 0u || latestProtoSlot_ >= prototypes_.size()) {
+        return;
+    }
+    ++lostScanCount_;
+    if (lostScanCount_ % 15 != 0) return;
+
+    usingInitCoarse_ = !usingInitCoarse_;
+    const Image& target = usingInitCoarse_ ? prototypes_[0].templ : prototypes_[latestProtoSlot_].templ;
+    if (target.width == initTempl_.width && target.height == initTempl_.height &&
+        target.data.size() >= static_cast<size_t>(target.width) * static_cast<size_t>(target.height)) {
+        rawTempl_ = target;
+        rebuildScalesFromRaw();
+    }
+}
+
+// 局部双引擎高速分支：DCF/DSST 帧间追踪 + 重复帧跳过 + 出画退出 + LCT 周期 HOG 验身
+std::vector<BBox> NccDetector::detectWithDcf(const Image& frame) {
+    if (isDuplicateFrame(frame)) {
+        lastFrameDup_ = true;
+        ++dupSkipCount_;
+        if (lastDcfBox_.w > 0 && lastDcfBox_.h > 0) {
+            return { BBox{ lastDcfBox_, lastDcfScore_ } };
+        }
+        return {};
+    }
+    lastFrameDup_ = false;
+
+    DcfOutput dcfRes = dcf_.update(frame);
+    if (!dcfRes.valid || dcfRes.box.w <= 0 || dcfRes.box.h <= 0) {
+        lastDcfUpdated_ = false;
+        return {};
+    }
+    ++dcfStep_;
+
+    // 出画硬退出：中心越界或裁切后宽高不足原框 60% 时直接给低分退回 LOST
+    Rect clipped = tt::detect::clampRect(dcfRes.box, frame.width, frame.height);
+    bool centerOob = (dcfRes.cx < 0.0f || dcfRes.cx >= static_cast<float>(frame.width) ||
+                      dcfRes.cy < 0.0f || dcfRes.cy >= static_cast<float>(frame.height));
+    bool clippedSmall = (static_cast<double>(clipped.w) < dcfRes.box.w * 0.60 ||
+                         static_cast<double>(clipped.h) < dcfRes.box.h * 0.60);
+    if (centerOob || clippedSmall || clipped.w <= 0 || clipped.h <= 0) {
+        lastDcfUpdated_ = false;
+        lastDcfBox_ = clipped;
+        lastDcfScore_ = 0.15;
+        return (clipped.w > 0 && clipped.h > 0) ? std::vector<BBox>{ BBox{ clipped, 0.15 } } : std::vector<BBox>{};
+    }
+
+    // LCT 紧致前景验身：每 5 帧或发生冻结时用原型库最优 HOG 校验防漂移
+    if (dcfStep_ % 5 == 0 || !dcfRes.updated) {
+        Image tight = tt::detect::cropImage(frame, clipped);
+        std::vector<float> hog = tt::detect::computeHogDescriptor(tight, hogW_, hogH_);
+        lastVerifyHog_ = hog.empty() ? 0.0 : bestPrototypeHogSim(hog);
+    }
+
+    freezeStreak_ = dcfRes.updated ? 0 : (freezeStreak_ + 1);
+    if (freezeStreak_ >= 4 || (!dcfRes.updated && lastVerifyHog_ < 0.12)) {
+        lastDcfUpdated_ = false;
+        lastDcfBox_ = clipped;
+        lastDcfScore_ = 0.18;
+        return { BBox{ clipped, 0.18 } };
+    }
+
+    // 按 peak/APCE 质量映射置信度并区分正常锁定、LCT 怀疑漂移与冻结滑行
+    double qPeak = std::clamp((static_cast<double>(dcfRes.peakVal) - 0.15) / 0.65, 0.0, 1.0);
+    double qApce = std::clamp((static_cast<double>(dcfRes.apce) - 6.0) / 34.0, 0.0, 1.0);
+    double q = 0.55 * qPeak + 0.45 * qApce;
+    double score = 0.42 + 0.13 * q;
+    if (dcfRes.updated) {
+        if (lastVerifyHog_ >= 0.15) {
+            score = 0.70 + 0.25 * q;
+            lastDcfUpdated_ = true;
+        } else {
+            score = 0.42 + 0.10 * q;
+            lastDcfUpdated_ = false;
+        }
+    } else {
+        lastDcfUpdated_ = false;
+    }
+
+    lastDcfBox_ = clipped;
+    lastDcfScore_ = score;
+    return { BBox{ clipped, score } };
+}
+
+// 回滚当前工作模板至初始注册模板，清空非初始原型槽并重置轮换状态
 void NccDetector::resetToInitTemplate() {
     if (initTempl_.width <= 0 || initTempl_.height <= 0 ||
         initTempl_.data.size() < static_cast<size_t>(initTempl_.width) * static_cast<size_t>(initTempl_.height)) {
         return;
     }
     rawTempl_ = initTempl_;
+    if (prototypes_.size() > 1u) {
+        prototypes_.resize(1u);
+    }
+    protoNextSlot_ = 1;
+    latestProtoSlot_ = 0;
+    lostScanCount_ = 0;
+    usingInitCoarse_ = true;
     rebuildScalesFromRaw();
 }
 
@@ -292,7 +522,7 @@ double NccDetector::rescoreCandidate(const Image& frame,
 
 // 仅对底层细尺度少量候选框做去均值 HOG 非抬分压制与排序，杜绝背景假阳性抬分
 void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candidates) const {
-    if (candidates.empty() || rawHog_.empty()) return;
+    if (candidates.empty() || (rawHog_.empty() && prototypes_.empty())) return;
 
     // 先按当前得分降序保留前 12 个候选，控制每帧 HOG 耗时不影响 T5a/T5b 达标
     std::sort(candidates.begin(), candidates.end(),
@@ -309,7 +539,8 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
         Image patch = tt::detect::cropImage(baseImg, b.rect);
         std::vector<float> candHog = tt::detect::computeHogDescriptor(patch, hogW_, hogH_);
         if (!candHog.empty()) {
-            sHog = tt::detect::centeredCosineSimilarity(candHog, rawHog_);
+            // 与多视角原型库（最多 5 个原型）及当前模板取最高去均值 HOG 相关
+            sHog = bestPrototypeHogSim(candHog);
             double score = b.score;
             // 低 HOG 相关性（< 0.20）按比例压分，>= 0.20 保持原分不抬高
             if (sHog < 0.20) {
@@ -619,6 +850,14 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
     // 全图搜索时零拷贝复用 frame，局部搜索时裁出小图 roi
     const bool isFullFrame = (region.x == 0 && region.y == 0 &&
         region.w == frame.width && region.h == frame.height);
+    // 已激活 DCF 且为局部搜索区时，直接走 1ms 高速双引擎局部路径
+    if (dcfActive_ && !isFullFrame) {
+        return detectWithDcf(frame);
+    }
+    // LOST 全图重捕时按 15 帧周期在 0 号初始模板与最新多视角原型间轮换粗扫
+    if (!dcfActive_ && isFullFrame) {
+        maybeRotateLostCoarseTemplate();
+    }
     Image cropped;
     const Image& roi = isFullFrame ? frame : (cropped = tt::detect::cropImage(frame, region));
 
@@ -662,14 +901,28 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
     const Candidate& bestCand = *std::max_element(curCandidates.begin(), curCandidates.end(),
         [](const Candidate& a, const Candidate& b) { return a.box.score < b.box.score; });
     std::vector<BBox> finalCandidates = refineFineScales(framePyr[0], bestCand, largeRoi);
+
+    // 补充最多 2 个空间不重叠的次优粗候选，供 HOG 细排后向 StubTracker 输出 Top-3
+    std::sort(curCandidates.begin(), curCandidates.end(),
+        [](const Candidate& a, const Candidate& b) { return a.box.score > b.box.score; });
+    int extraAdded = 0;
+    for (const auto& c : curCandidates) {
+        if (extraAdded >= 2 || c.box.score < cfg_.scoreThreshold) break;
+        if (tt::detect::computeIoU(c.box.rect, bestCand.box.rect) <= cfg_.nmsIoU) {
+            finalCandidates.push_back(c.box);
+            ++extraAdded;
+        }
+    }
     rerankWithHog(framePyr[0], finalCandidates);
 
-    // 4. 从 roi 局部坐标还原到整帧坐标并做最终 NMS
+    // 4. 从 roi 局部坐标还原到整帧坐标，NMS 后按分降序返回最多 Top-3 候选
     for (auto& b : finalCandidates) {
         b.rect.x += region.x;
         b.rect.y += region.y;
     }
-    return tt::detect::nms(std::move(finalCandidates), cfg_.nmsIoU);
+    std::vector<BBox> out = tt::detect::nms(std::move(finalCandidates), cfg_.nmsIoU);
+    if (out.size() > 3u) out.resize(3u);
+    return out;
 }
 
 int64_t NccDetector::dotProductRow(const unsigned char* a, const unsigned char* b, int len) {

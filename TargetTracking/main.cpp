@@ -119,7 +119,6 @@ struct WorkerState {
 	std::atomic<int> pendingUiFrames{ 0 };
 	int ds = 2;	// [Lead fix] 自适应降采样倍率
 	int frameIdx = 0;
-	int lostStreak = 0;
 };
 
 // [Lead fix] 从当前工作目录和程序所在目录向上最多 4 级查找资源文件
@@ -172,35 +171,6 @@ static void connectSliderParams(ScreenView* view, SharedParams& params) {
 		params.lostFrames.store(v, std::memory_order_relaxed);
 		params.dirty.store(true, std::memory_order_release);
 	});
-}
-
-// [Lead fix] 跟踪高置信帧执行在线更新（>=0.70 保存高分快照），连续丢失每 15 帧交替切换快照与初始模板
-static void maintainTemplate(WorkerState& state, const Image& small, const TrackResult& r) {
-	const double topScore = state.loggedDetector.lastTopScore;
-	if (r.state == 1 && topScore >= 0.55) {
-		// 按 alpha=0.15, beta=0.05 更新模板；高分帧(>=0.70)保存最新高分快照
-		const bool saveSnapshot = (topScore >= 0.70);
-		state.detector.updateTemplate(small, r.rect, 0.15, 0.05, saveSnapshot);
-	}
-	if (r.state == 0) {
-		++state.lostStreak;
-		if (state.lostStreak > 0 && state.lostStreak % 15 == 0) {
-			// 每满 15 帧交替切换模板：奇数次(15/45/75...)用高分快照（无快照回退初始模板），偶数次(30/60/90...)用初始模板
-			if ((state.lostStreak / 15) % 2 == 1) {
-				if (state.detector.useLastGoodTemplate()) {
-					qDebug().noquote() << QString("[Template] lostStreak=%1, useLastGoodTemplate()").arg(state.lostStreak);
-				} else {
-					state.detector.resetToInitTemplate();
-					qDebug().noquote() << QString("[Template] lostStreak=%1, no snapshot -> resetToInitTemplate()").arg(state.lostStreak);
-				}
-			} else {
-				state.detector.resetToInitTemplate();
-				qDebug().noquote() << QString("[Template] lostStreak=%1, resetToInitTemplate()").arg(state.lostStreak);
-			}
-		}
-	} else {
-		state.lostStreak = 0;
-	}
 }
 
 // [Lead fix] 2K/4K 显示帧等比缩放到宽 1280 再转 QImage，并通过 QueuedConnection 推送到主线程
@@ -262,7 +232,8 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 	TrackResult r{};
 	if (kEnableTracker) {
 		r = state.pipeline.process(small);
-		maintainTemplate(state, small, r);
+		// [Lead fix] 将跟踪结果同步至双引擎检测器，统一驱动 DCF 启停与多视角原型库维护
+		state.detector.syncTrackState(small, r.rect, static_cast<int>(r.state));
 	} else {
 		vector<BBox> boxes = state.loggedDetector.detect(small, { 0, 0, small.width, small.height });
 		if (!boxes.empty()) {

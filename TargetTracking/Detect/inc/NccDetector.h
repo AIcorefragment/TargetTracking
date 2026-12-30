@@ -2,8 +2,10 @@
 
 #include "Types.h"
 #include "Detector.h"
+#include "DcfCore.h"
 #include "IntegralImage.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +34,9 @@ public:
     bool updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha = 0.15, double beta = 0.05, bool saveSnapshot = false);
     void resetToInitTemplate();
     bool useLastGoodTemplate();
+    void syncTrackState(const tt::Image& frame, const tt::Rect& box, int state);
+    void resetDcf();
+    int duplicateSkipCount() const { return dupSkipCount_; }
 
 private:
     struct PreparedTemplate {
@@ -57,6 +62,11 @@ private:
         bool fromPart = false;
     };
 
+    struct Prototype {
+        tt::Image templ;
+        std::vector<float> hog;
+    };
+
     Config cfg_;
     tt::Image rawTempl_;    /* 原始参考图 */
     int pyramidLevels_ = 1;
@@ -67,6 +77,26 @@ private:
     int hogH_ = 64;
     std::vector<float> initHog_;
     std::vector<float> rawHog_;
+
+    // Phase 2 双引擎（DCF/DSST 局部高速跟踪 + LCT 验身 + 多视角原型库）
+    tt::DcfCore dcf_;
+    bool dcfActive_ = false;
+    int dcfStep_ = 0;
+    int freezeStreak_ = 0;
+    double lastVerifyHog_ = 1.0;
+    tt::Rect lastDcfBox_{};
+    double lastDcfScore_ = 0.0;
+    bool lastDcfUpdated_ = false;
+    std::array<unsigned char, 64> prevSig_{};
+    bool hasPrevSig_ = false;
+    bool lastFrameDup_ = false;
+    std::vector<Prototype> prototypes_;
+    size_t protoNextSlot_ = 1;
+    size_t latestProtoSlot_ = 0;
+    int lostScanCount_ = 0;
+    bool usingInitCoarse_ = true;
+    int dupSkipCount_ = 0;
+
     mutable tt::detect::IntegralImage integral_;
     mutable tt::detect::IntegralImage gradIntegral_;
     mutable std::vector<double> scoresBuf_;
@@ -99,6 +129,11 @@ private:
                             const tt::Image& templGrad,
                             int x, int y, double sGray) const;
     void rerankWithHog(const tt::Image& baseImg, std::vector<tt::BBox>& candidates) const;
+    static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame);
+    bool isDuplicateFrame(const tt::Image& frame);
+    double bestPrototypeHogSim(const std::vector<float>& hog) const;
+    void maybeRotateLostCoarseTemplate();
+    std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
     std::vector<tt::BBox> matchGradLocal(const tt::Image& frame,
                                          const tt::Image& templGrad,
                                          const tt::Rect& region,
