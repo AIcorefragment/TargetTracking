@@ -9,6 +9,40 @@
 #include <cstdint>
 #include <vector>
 
+namespace tt {
+namespace detail {
+
+struct PreparedTemplate {
+    tt::Image templ;
+    int width = 0;
+    int height = 0;
+    int64_t sum = 0;
+    int64_t sqSum = 0;
+    double devSq = 0.0;
+    double scale = 1.0;
+};
+
+struct CoarseScaleEntry {
+    double scale = 1.0;
+    std::vector<PreparedTemplate> levels;
+    PreparedTemplate topGrad;
+};
+
+struct Candidate {
+    tt::BBox box;
+    size_t scaleIdx = 0;
+    bool fromGrad = false;
+    bool fromPart = false;
+};
+
+struct Prototype {
+    tt::Image templ;
+    std::vector<float> hog;
+};
+
+} // namespace detail
+} // namespace tt
+
 class NccDetector : public IDetector {
 public:
     struct Config {
@@ -55,33 +89,10 @@ public:
     float initGyRatio() const;
 
 private:
-    struct PreparedTemplate {
-        tt::Image templ;
-        int width = 0;
-        int height = 0;
-        int64_t sum = 0;
-        int64_t sqSum = 0;
-        double devSq = 0.0;
-        double scale = 1.0;
-    };
-
-    struct CoarseScaleEntry {
-        double scale = 1.0;
-        std::vector<PreparedTemplate> levels;
-        PreparedTemplate topGrad;
-    };
-
-    struct Candidate {
-        tt::BBox box;
-        size_t scaleIdx = 0;
-        bool fromGrad = false;
-        bool fromPart = false;
-    };
-
-    struct Prototype {
-        tt::Image templ;
-        std::vector<float> hog;
-    };
+    using PreparedTemplate = tt::detail::PreparedTemplate;
+    using CoarseScaleEntry = tt::detail::CoarseScaleEntry;
+    using Candidate = tt::detail::Candidate;
+    using Prototype = tt::detail::Prototype;
 
     Config cfg_;
     tt::Image rawTempl_;    /* 原始参考图 */
@@ -125,64 +136,13 @@ private:
     mutable tt::detect::IntegralImage gradIntegral_;
     mutable std::vector<double> scoresBuf_;
 
-    static PreparedTemplate prepareTemplate(const tt::Image& img, double scale);
-    static int64_t dotProductRow(const unsigned char* a, const unsigned char* b, int len);
-    static int64_t dotProductPatch(const unsigned char* framePtr, int frameStride,
-                                   const unsigned char* templPtr, int w, int h);
-    static double znccPatch(const tt::Image& a, const tt::Image& b, bool* valid = nullptr);
-    static double computeCenterAnchorCorr(const tt::Image& a, const tt::Image& b);
-    static double fuseGrayGrad(double sGray, double sGrad, bool gradValid);
-
-    std::vector<tt::BBox> matchSingleScale(const tt::Image& frame,
-                                           const tt::detect::IntegralImage& integral,
-                                           const PreparedTemplate& pt,
-                                           const tt::Rect& region,
-                                           double threshold,
-                                           int stride = 1) const;
-    double nccAt(const tt::Image& frame,
-                 const tt::detect::IntegralImage& integral,
-                 const PreparedTemplate& pt,
-                 int x, int y) const;
-    double nccPartTrimmed(const tt::Image& frame,
-                          const tt::detect::IntegralImage& integral,
-                          const PreparedTemplate& pt,
-                          int x, int y) const;
-    double rescoreCandidate(const tt::Image& frame,
-                            const tt::detect::IntegralImage& integral,
-                            const PreparedTemplate& pt,
-                            const tt::Image& templGrad,
-                            int x, int y, double sGray) const;
-    void rerankWithHog(const tt::Image& baseImg, const tt::Rect& region,
-                       int frameW, int frameH, bool isFullScan,
-                       std::vector<tt::BBox>& candidates,
-                       std::vector<tt::BBox>* diagAllRanked = nullptr) const;
-    static float computeGyRatio(const tt::Image& img);
-    static void applyMarginGate(std::vector<tt::BBox>& ranked);
     void recordFullScanDiag(const tt::Image& baseImg, const tt::Rect& region,
                             int frameW, int frameH,
                             const std::vector<tt::BBox>& diagRanked,
                             const std::vector<Candidate>& coarseCands) const;
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame, const tt::Rect& roi);
     bool isDuplicateFrame(const tt::Image& frame, const tt::Rect& roi);
-    double bestPrototypeHogSim(const std::vector<float>& hog) const;
-    void verifyDcfAgainstInit(const tt::Image& frame, const tt::Rect& box,
-                              double& verifyHogInit, double& verifyNccInit) const;
     void maybeRotateLostCoarseTemplate();
     std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
-    std::vector<tt::BBox> matchGradLocal(const tt::Image& frame,
-                                         const tt::Image& templGrad,
-                                         const tt::Rect& region,
-                                         double scale, double threshold) const;
-    std::vector<Candidate> filterCoarseCandidates(std::vector<Candidate> cands, double iouThr) const;
-    std::vector<Candidate> coarseScanTop(const tt::Image& topImg, double coarseThr,
-                                         bool largeRoi, bool isFullFrame) const;
-    std::vector<Candidate> coarseScanTopGrad(const tt::Image& topImg,
-                                             bool largeRoi, bool isFullFrame) const;
-    std::vector<Candidate> searchPartFallback(const std::vector<tt::Image>& framePyr) const;
-    std::vector<Candidate> refinePyramid(const std::vector<tt::Image>& framePyr,
-                                         std::vector<Candidate> curCandidates,
-                                         double coarseThr, bool largeRoi) const;
-    std::vector<tt::BBox> refineFineScales(const tt::Image& baseImg, const Candidate& bestCand, bool largeRoi) const;
-    bool isLocalMax(const std::vector<double>& scores, int sw, int sh, int i, int j, double s) const;
     void rebuildScalesFromRaw();
 };
