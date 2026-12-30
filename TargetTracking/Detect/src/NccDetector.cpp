@@ -74,13 +74,15 @@ void NccDetector::setTemplate(const Image& templ) {
     rebuildScalesFromRaw();
 }
 
-// 重置 DCF 状态、冻结计数与 64 点重复帧指纹缓存
+// 重置 DCF 状态、冻结计数、验身失败计数与 64 点重复帧指纹缓存
 void NccDetector::resetDcf() {
     dcf_.reset();
     dcfActive_ = false;
     dcfStep_ = 0;
     freezeStreak_ = 0;
+    verifyFailStreak_ = 0;
     lastVerifyHog_ = 1.0;
+    lastVerifyNcc_ = 1.0;
     lastDcfBox_ = {};
     lastDcfScore_ = 0.0;
     lastDcfUpdated_ = false;
@@ -135,6 +137,58 @@ double NccDetector::bestPrototypeHogSim(const std::vector<float>& hog) const {
     return hasRef ? best : 0.0;
 }
 
+// 仅锚定 0 号不可变原始模板做局部验身：整框去均值 HOG + 中央 70% 核心前景灰度/梯度相关
+void NccDetector::verifyDcfAgainstInit(const Image& frame, const Rect& box,
+                                       double& verifyHogInit, double& verifyNccInit) const {
+    verifyHogInit = 0.0;
+    verifyNccInit = 0.0;
+    if (initTempl_.width <= 0 || initTempl_.height <= 0 || box.w <= 0 || box.h <= 0) return;
+
+    Image tight = tt::detect::cropImage(frame, box);
+    if (tight.width <= 0 || tight.height <= 0) return;
+
+    // 1. 整框 HOG 仅与 0 号不可变 initHog_ 比对，严禁用 1..4 号动态槽位放行验身
+    if (!initHog_.empty()) {
+        std::vector<float> hog = tt::detect::computeHogDescriptor(tight, hogW_, hogH_);
+        if (!hog.empty()) {
+            verifyHogInit = tt::detect::centeredCosineSimilarity(hog, initHog_);
+        }
+    }
+
+    // 2. 缩放到初始模板尺寸后取中央 70% 核心前景（各缩 15%），并允许 ±2px 步态抖动对齐
+    Image resized = (tight.width == initTempl_.width && tight.height == initTempl_.height)
+        ? std::move(tight) : tt::resizeBilinear(tight, initTempl_.width, initTempl_.height);
+    if (resized.data.size() < static_cast<size_t>(initTempl_.width) * static_cast<size_t>(initTempl_.height)) return;
+
+    const int dx = static_cast<int>(std::lround(initTempl_.width * 0.15));
+    const int dy = static_cast<int>(std::lround(initTempl_.height * 0.15));
+    const int cw = initTempl_.width - 2 * dx;
+    const int ch = initTempl_.height - 2 * dy;
+    const bool useCore = (cw >= 4 && ch >= 4);
+    Image initGrad = tt::detect::computeGradMag(initTempl_);
+    Image resGrad = tt::detect::computeGradMag(resized);
+    Image coreInit = useCore ? tt::detect::cropImage(initTempl_, { dx, dy, cw, ch }) : initTempl_;
+    Image coreInitGrad = useCore ? tt::detect::cropImage(initGrad, { dx, dy, cw, ch }) : initGrad;
+
+    double bestNcc = -1.0;
+    const int offsets[3] = { -2, 0, 2 };
+    for (int oy : offsets) {
+        for (int ox : offsets) {
+            if (!useCore && (ox != 0 || oy != 0)) continue;
+            int sx = useCore ? std::clamp(dx + ox, 0, initTempl_.width - cw) : 0;
+            int sy = useCore ? std::clamp(dy + oy, 0, initTempl_.height - ch) : 0;
+            Image cCur = useCore ? tt::detect::cropImage(resized, { sx, sy, cw, ch }) : resized;
+            Image cCurGrad = useCore ? tt::detect::cropImage(resGrad, { sx, sy, cw, ch }) : resGrad;
+            double acGray = znccPatch(cCur, coreInit);
+            bool gradValid = false;
+            double acGrad = znccPatch(cCurGrad, coreInitGrad, &gradValid);
+            double fused = gradValid ? std::max(acGray, acGrad) : acGray;
+            if (fused > bestNcc) bestNcc = fused;
+        }
+    }
+    verifyNccInit = (bestNcc > -0.5) ? bestNcc : 0.0;
+}
+
 // 由外部跟踪状态同步驱动 DCF 启停与多视角原型库增量维护
 void NccDetector::syncTrackState(const Image& frame, const Rect& box, int state) {
     if (state == 0) {
@@ -154,8 +208,10 @@ void NccDetector::syncTrackState(const Image& frame, const Rect& box, int state)
         if (dcf_.init(frame, box)) {
             dcfActive_ = true;
             freezeStreak_ = 0;
+            verifyFailStreak_ = 0;
             dcfStep_ = 0;
             lastVerifyHog_ = 1.0;
+            lastVerifyNcc_ = 1.0;
             lastDcfBox_ = tt::detect::clampRect(box, frame.width, frame.height);
             lastDcfScore_ = 0.85;
             lastDcfUpdated_ = false;
@@ -166,9 +222,9 @@ void NccDetector::syncTrackState(const Image& frame, const Rect& box, int state)
         return;
     }
 
-    // 非重复帧、DCF 正常更新且远离四边 >= 6px 时，按新视角条件对齐存入 1..4 号槽位
+    // 非重复帧、验身通过、DCF 正常更新且远离四边 >= 6px 时，按新视角条件对齐存入 1..4 号槽位
     lostScanCount_ = 0;
-    if (!lastDcfUpdated_ || lastFrameDup_ || prototypes_.empty()) return;
+    if (!lastDcfUpdated_ || verifyFailStreak_ > 0 || lastFrameDup_ || prototypes_.empty()) return;
     if (box.x < 6 || box.y < 6 ||
         static_cast<int64_t>(box.x) + box.w > static_cast<int64_t>(frame.width) - 6 ||
         static_cast<int64_t>(box.y) + box.h > static_cast<int64_t>(frame.height) - 6) {
@@ -249,34 +305,34 @@ std::vector<BBox> NccDetector::detectWithDcf(const Image& frame) {
         return (clipped.w > 0 && clipped.h > 0) ? std::vector<BBox>{ BBox{ clipped, 0.15 } } : std::vector<BBox>{};
     }
 
-    // LCT 紧致前景验身：每 5 帧或发生冻结时用原型库最优 HOG 校验防漂移
-    if (dcfStep_ % 5 == 0 || !dcfRes.updated) {
-        Image tight = tt::detect::cropImage(frame, clipped);
-        std::vector<float> hog = tt::detect::computeHogDescriptor(tight, hogW_, hogH_);
-        lastVerifyHog_ = hog.empty() ? 0.0 : bestPrototypeHogSim(hog);
+    // 仅锚定 0 号原始模板每 3 帧或冻结时验身，维护独立连续失败计数
+    if (dcfStep_ % 3 == 0 || !dcfRes.updated) {
+        verifyDcfAgainstInit(frame, clipped, lastVerifyHog_, lastVerifyNcc_);
+        // 实测随机背景中央 70% 灰度相关中位数≈0.13（无区分力），故以 HOG 为主判据、NCC 仅辅助极低分兜底
+        bool verifyFailed = (lastVerifyHog_ < 0.06) || (lastVerifyHog_ < 0.10 && lastVerifyNcc_ < 0.08);
+        verifyFailStreak_ = verifyFailed ? (verifyFailStreak_ + 1) : 0;
     }
 
+    // 独立一票否决：连续 2 次验身失败时无视高 APCE 直接返回 0.20 强制切回 LOST
     freezeStreak_ = dcfRes.updated ? 0 : (freezeStreak_ + 1);
-    if (freezeStreak_ >= 4 || (!dcfRes.updated && lastVerifyHog_ < 0.12)) {
+    if (verifyFailStreak_ >= 2 || freezeStreak_ >= 4 || (!dcfRes.updated && lastVerifyHog_ < 0.12)) {
         lastDcfUpdated_ = false;
         lastDcfBox_ = clipped;
-        lastDcfScore_ = 0.18;
-        return { BBox{ clipped, 0.18 } };
+        lastDcfScore_ = (verifyFailStreak_ >= 2) ? 0.20 : 0.18;
+        return { BBox{ clipped, lastDcfScore_ } };
     }
 
-    // 按 peak/APCE 质量映射置信度并区分正常锁定、LCT 怀疑漂移与冻结滑行
+    // 按 peak/APCE 质量映射分数；verifyFailStreak_==1 期间全帧压顶 <=0.50 且禁写原型，杜绝 0.50->0.92 回弹
     double qPeak = std::clamp((static_cast<double>(dcfRes.peakVal) - 0.15) / 0.65, 0.0, 1.0);
     double qApce = std::clamp((static_cast<double>(dcfRes.apce) - 6.0) / 34.0, 0.0, 1.0);
     double q = 0.55 * qPeak + 0.45 * qApce;
     double score = 0.42 + 0.13 * q;
-    if (dcfRes.updated) {
-        if (lastVerifyHog_ >= 0.15) {
-            score = 0.70 + 0.25 * q;
-            lastDcfUpdated_ = true;
-        } else {
-            score = 0.42 + 0.10 * q;
-            lastDcfUpdated_ = false;
-        }
+    if (verifyFailStreak_ >= 1) {
+        score = std::min(0.50, 0.42 + 0.08 * q);
+        lastDcfUpdated_ = false;
+    } else if (dcfRes.updated) {
+        score = 0.70 + 0.25 * q;
+        lastDcfUpdated_ = true;
     } else {
         lastDcfUpdated_ = false;
     }
@@ -881,7 +937,9 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
     };
 
     // 2. 灰度未命中或局部低分时，先尝试梯度幅值兜底（抗反色/变色），再尝试 2x2 分块兜底（抗重度遮挡）
-    if (curCandidates.empty() || (!largeRoi && bestScoreOf(curCandidates) < 0.65)) {
+    // 全图大搜索区的梯度兜底较重，目标持续缺席时仅每 3 次全图扫描执行 1 次以守住全图 <= 50ms
+    const bool gradGateOpen = !largeRoi || (fullGradGate_++ % 3 == 0);
+    if (gradGateOpen && (curCandidates.empty() || (!largeRoi && bestScoreOf(curCandidates) < 0.65))) {
         std::vector<Candidate> gradCands = coarseScanTopGrad(framePyr.back(), largeRoi);
         if (!gradCands.empty()) {
             gradCands = refinePyramid(framePyr, std::move(gradCands), coarseThr, largeRoi);
@@ -907,7 +965,7 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
         [](const Candidate& a, const Candidate& b) { return a.box.score > b.box.score; });
     int extraAdded = 0;
     for (const auto& c : curCandidates) {
-        if (extraAdded >= 2 || c.box.score < cfg_.scoreThreshold) break;
+        if (!largeRoi || extraAdded >= 2 || c.box.score < cfg_.scoreThreshold) break;
         if (tt::detect::computeIoU(c.box.rect, bestCand.box.rect) <= cfg_.nmsIoU) {
             finalCandidates.push_back(c.box);
             ++extraAdded;

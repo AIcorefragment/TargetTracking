@@ -83,7 +83,9 @@ private:
     bool dcfActive_ = false;
     int dcfStep_ = 0;
     int freezeStreak_ = 0;
+    int verifyFailStreak_ = 0;
     double lastVerifyHog_ = 1.0;
+    double lastVerifyNcc_ = 1.0;
     tt::Rect lastDcfBox_{};
     double lastDcfScore_ = 0.0;
     bool lastDcfUpdated_ = false;
@@ -96,6 +98,7 @@ private:
     int lostScanCount_ = 0;
     bool usingInitCoarse_ = true;
     int dupSkipCount_ = 0;
+    int fullGradGate_ = 0;
 
     mutable tt::detect::IntegralImage integral_;
     mutable tt::detect::IntegralImage gradIntegral_;
@@ -132,6 +135,8 @@ private:
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame);
     bool isDuplicateFrame(const tt::Image& frame);
     double bestPrototypeHogSim(const std::vector<float>& hog) const;
+    void verifyDcfAgainstInit(const tt::Image& frame, const tt::Rect& box,
+                              double& verifyHogInit, double& verifyNccInit) const;
     void maybeRotateLostCoarseTemplate();
     std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
     std::vector<tt::BBox> matchGradLocal(const tt::Image& frame,
