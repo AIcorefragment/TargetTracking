@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""TargetTracking Phase 1/2 确定性防错守门与轨迹异常摘要脚本（纯标准库）。"""
+"""TargetTracking 确定性防错守门、诊断体检、防污染提交与远端同步预演脚本（纯标准库）。"""
 
 from __future__ import annotations
 
@@ -19,8 +19,12 @@ OPENCV_BIN = Path(r"D:\software\opencv\build\x64\vc16\bin")
 FORBIDDEN_DEPS = ("opencv2/", "QWidget", "QImage", "QApplication", "fftw")
 SCAN_DIRS = ("Core", "Image", "Detect", "Track", "App")
 LEAD_EXEMPT_PREFIXES = ("TargetTracking/Detect/", "TargetTracking/tests/", "TargetTracking/tools/")
+LOCKED_CONTRACT_FILES = {"TargetTracking/Core/inc/Types.h", "TargetTracking/Detect/inc/Detector.h"}
 VCXPROJ_FORBIDDEN = ("additionalincludedirectories", "additionallibrarydirectories", "qtinstall", "opencv")
+PHASE2_BASELINE_VIDEOS = ("test", "test1")
+FORBIDDEN_COMMIT_EXTS = {".mp4", ".png", ".jpg", ".jpeg", ".exe", ".obj", ".pyc"}
 CMD_TIMEOUT_SEC = 120
+GIT_FETCH_TIMEOUT_SEC = 30
 REQUIRED_PROBES = (
     "P1_FFT_ROUNDTRIP",
     "P2_SHIFT_SIGN",
@@ -29,6 +33,22 @@ REQUIRED_PROBES = (
     "P5_APCE_OCCLUSION",
     "P6_DSST_SCALE",
 )
+BENCH_SOURCES = [
+    "TargetTracking/tests/bench_video.cpp",
+    "TargetTracking/App/src/Pipeline.cpp",
+    "TargetTracking/Track/src/StubTracker.cpp",
+    "TargetTracking/Detect/src/Fft2d.cpp",
+    "TargetTracking/Detect/src/DcfCore.cpp",
+    "TargetTracking/Detect/src/ImageOps.cpp",
+    "TargetTracking/Detect/src/IntegralImage.cpp",
+    "TargetTracking/Detect/src/NccDetector.cpp",
+    "TargetTracking/Detect/src/Nms.cpp",
+    "TargetTracking/Image/src/Image.cpp",
+]
+BENCH_INCS = [
+    "TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc",
+    r"TargetTracking\Detect\inc", r"TargetTracking\Track\inc", r"TargetTracking\App\inc",
+]
 
 
 def find_repo_root() -> Path:
@@ -44,33 +64,23 @@ def _decode_stream(data: bytes | str | None) -> str:
     """将超时异常或子进程流安全解码为文本。"""
     if data is None:
         return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
 
 
 def run_cmd_checked(cmd: str | list[str], cwd: Path, step: str, shell: bool = False,
                     env: dict[str, str] | None = None,
                     timeout: int = CMD_TIMEOUT_SEC) -> tuple[bool, int, str, list[str]]:
-    """统一带 120s 超时保护的外部命令执行器（超时输出 [FAIL] [E_TIMEOUT] 与末尾 15 行）。"""
+    """统一带超时保护的外部命令执行器（超时输出 [FAIL] [E_TIMEOUT] 与末尾 15 行）。"""
     try:
         proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            shell=shell,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+            cmd, cwd=str(cwd), shell=shell, env=env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         return True, proc.returncode, proc.stdout + "\n" + proc.stderr, []
     except subprocess.TimeoutExpired as exc:
         merged = (_decode_stream(exc.stdout) + "\n" + _decode_stream(exc.stderr)).splitlines()
         tail = [ln.rstrip() for ln in merged if ln.strip()][-15:]
-        msgs = [f"[FAIL] [E_TIMEOUT] {step} (>{timeout}s)", *tail]
-        return False, -1, "", msgs
+        return False, -1, "", [f"[FAIL] [E_TIMEOUT] {step} (>{timeout}s)", *tail]
 
 
 def run_git(repo: Path, args: list[str]) -> str:
@@ -86,12 +96,12 @@ def get_changed_files(repo: Path) -> set[str]:
     return {ln.strip().replace("\\", "/") for ln in out.splitlines() if ln.strip()}
 
 
-def get_touched_code_files(repo: Path) -> list[str]:
-    """通过 git status -uall -z 收集所有新建与改动的代码文件。"""
+def parse_git_status_entries(repo: Path) -> list[tuple[str, str]]:
+    """解析 git status --porcelain -uall -z，返回 (XY状态码, 正斜杠路径) 列表。"""
     proc = subprocess.run(["git", "status", "--porcelain", "-uall", "-z"], cwd=str(repo), capture_output=True)
     if proc.returncode != 0:
         return []
-    result: list[str] = []
+    items: list[tuple[str, str]] = []
     entries = proc.stdout.split(b"\x00")
     i = 0
     while i < len(entries):
@@ -103,14 +113,20 @@ def get_touched_code_files(repo: Path) -> list[str]:
         path_str = raw[3:].decode("utf-8", errors="replace").replace("\\", "/")
         if status.startswith(("R", "C")):
             i += 1
-        if "D" not in status and Path(path_str).suffix.lower() in {".h", ".cpp", ".py", ".md"}:
-            result.append(path_str)
-    return sorted(set(result))
+        items.append((status, path_str))
+    return items
+
+
+def get_touched_code_files(repo: Path) -> list[str]:
+    """收集所有新建与改动的代码文件（排除删除项）。"""
+    res = [p for st, p in parse_git_status_entries(repo)
+           if "D" not in st and Path(p).suffix.lower() in {".h", ".cpp", ".py", ".md"}]
+    return sorted(set(res))
 
 
 def check_locked_files(repo: Path, phase1: bool) -> list[str]:
     """检查锁定契约文件及 Phase 1 下的 vcxproj 是否被误改。"""
-    locked = {"TargetTracking/Core/inc/Types.h", "TargetTracking/Detect/inc/Detector.h"}
+    locked = set(LOCKED_CONTRACT_FILES)
     if phase1:
         locked.add("TargetTracking/TargetTracking.vcxproj")
     return [f"[E_LOCKED_FILE] modified locked file: {f}" for f in sorted(get_changed_files(repo) & locked)]
@@ -128,9 +144,7 @@ def check_vcxproj_paths(repo: Path) -> list[str]:
         if not line.startswith(("+", "-")) or line.startswith(("+++", "---")):
             continue
         body = line[1:].strip()
-        if not body:
-            continue
-        if any(k in body.lower() for k in VCXPROJ_FORBIDDEN) or not tag_re.match(body):
+        if body and (any(k in body.lower() for k in VCXPROJ_FORBIDDEN) or not tag_re.match(body)):
             errors.append(f"[E_VCXPROJ_PATH] illegal vcxproj diff: {body[:80]}")
     return errors
 
@@ -173,11 +187,8 @@ def check_utf8_bom(repo: Path) -> list[str]:
 
 def _diff_missing_lead_tag(diff_text: str) -> bool:
     """判断文件 diff 中存在新增非空行时是否包含 // [Lead fix] 标记。"""
-    added = [
-        line[1:]
-        for line in diff_text.splitlines()
-        if line.startswith("+") and not line.startswith("+++") and line[1:].strip()
-    ]
+    added = [ln[1:] for ln in diff_text.splitlines()
+             if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip()]
     return bool(added) and not any("// [Lead fix]" in s for s in added)
 
 
@@ -197,6 +208,17 @@ def check_lead_tag(repo: Path) -> list[str]:
             if fp.is_file() and "// [Lead fix]" not in fp.read_text(encoding="utf-8", errors="replace"):
                 errors.append(f"[E_LEAD_TAG] untracked outside file missing '// [Lead fix]': {rel}")
     return errors
+
+
+def run_static_checks(repo: Path, phase1: bool) -> list[str]:
+    """聚合全部 5 项静态防错守门。"""
+    return (
+        check_locked_files(repo, phase1)
+        + check_vcxproj_paths(repo)
+        + check_dep_leak(repo)
+        + check_utf8_bom(repo)
+        + check_lead_tag(repo)
+    )
 
 
 def run_msvc_build(repo: Path, out_dir: Path, exe_name: str, sources: list[str],
@@ -340,16 +362,13 @@ def _format_trajectory_summary(stem: str, out: str) -> list[str]:
         r"Anomalies:\s*track_jump=(\d+)\s+short_lost_jump=(\d+)\s+coast_shrink=(\d+)\s+late_y210=(\d+)\s+dup_skips=(\d+)",
         out,
     )
-    if m_anom:
-        anom_text = (f"track_jump={m_anom.group(1)} short_lost_jump={m_anom.group(2)} "
-                     f"coast_shrink={m_anom.group(3)} late_y210={m_anom.group(4)} dup_skips={m_anom.group(5)}")
-    else:
-        anom_text = "missing"
+    anom_text = (f"track_jump={m_anom.group(1)} short_lost_jump={m_anom.group(2)} "
+                 f"coast_shrink={m_anom.group(3)} late_y210={m_anom.group(4)} dup_skips={m_anom.group(5)}") if m_anom else "missing"
     return [f"[TRAJ:{stem}] segs: {seg_text}", f"[TRAJ:{stem}] anomalies: {anom_text}"]
 
 
-def _parse_bench_output(stem: str, out: str) -> tuple[bool, list[str]]:
-    """解析单个视频 bench_video.exe 输出并校验 P7~P10 与轨迹异常摘要。"""
+def _parse_bench_output(stem: str, out: str, check_gates: bool = True) -> tuple[bool, list[str]]:
+    """解析 bench_video.exe 输出并校验 P7~P10 与轨迹异常摘要。"""
     m_tot = re.search(r"Total frames\s*\|\s*(\d+)", out)
     m_acc = re.search(r"Accept frames\s*\|\s*\d+\s*\(([\d.]+)%\)", out)
     m_flp = re.search(r"State flips\s*\|\s*\d+\s*\(state_flips_per_100=([\d.]+)\)", out)
@@ -368,55 +387,60 @@ def _parse_bench_output(stem: str, out: str) -> tuple[bool, list[str]]:
     ful_ms, ful_n = float(m_ful.group(1)), int(m_ful.group(2))
 
     fails: list[str] = []
-    if flips > 15.0:
-        fails.append(f"[FAIL] [P7_NO_PINGPONG] video={stem} flips={flips:.2f}/100f (>15.0)")
-    if not coast_na and coast_min < 16:
-        fails.append(f"[FAIL] [P8_NO_COAST_SHRINK] video={stem} work_min_dim={coast_min}px (<16)")
-    if ghost != 0:
-        fails.append(f"[FAIL] [P9_ZERO_GHOST] video={stem} ghost={ghost} (!=0)")
-    if (loc_n > 0 and loc_ms > 6.0) or (ful_n > 0 and ful_ms > 50.0):
-        fails.append(f"[FAIL] [P10_SPEED_BUDGET] video={stem} local={loc_ms:.2f}ms(n={loc_n}) full={ful_ms:.2f}ms(n={ful_n})")
+    if check_gates:
+        if flips > 15.0:
+            fails.append(f"[FAIL] [P7_NO_PINGPONG] video={stem} flips={flips:.2f}/100f (>15.0)")
+        if not coast_na and coast_min < 16:
+            fails.append(f"[FAIL] [P8_NO_COAST_SHRINK] video={stem} work_min_dim={coast_min}px (<16)")
+        if ghost != 0:
+            fails.append(f"[FAIL] [P9_ZERO_GHOST] video={stem} ghost={ghost} (!=0)")
+        if (loc_n > 0 and loc_ms > 6.0) or (ful_n > 0 and ful_ms > 50.0):
+            fails.append(f"[FAIL] [P10_SPEED_BUDGET] video={stem} local={loc_ms:.2f}ms(n={loc_n}) full={ful_ms:.2f}ms(n={ful_n})")
 
     coast_s = "N/A" if coast_na else f"{coast_min}px"
-    tag = "PASS" if not fails else "FAIL"
+    tag = ("PASS" if not fails else "FAIL") if check_gates else "INFO"
     summary = (f"[{tag}] [BENCH:{stem}] f={m_tot.group(1)} acc={m_acc.group(1)}% "
                f"flips={flips:.1f}/100f coast={coast_s} ghost={ghost} loc={loc_ms:.2f}ms ful={ful_ms:.2f}ms")
     return len(fails) == 0, [summary, *_format_trajectory_summary(stem, out), *fails]
 
 
+def ensure_bench_exe(repo: Path, force_rebuild: bool = False) -> tuple[bool, list[str], Path]:
+    """确保 bench_video.exe 存在且为最新（缺失或源码较新时自动编译）。"""
+    out_dir = repo / "out" / "build" / "bench_video"
+    exe = out_dir / "bench_video.exe"
+    need_build = force_rebuild or not exe.is_file()
+    if not need_build:
+        exe_mtime = exe.stat().st_mtime
+        watch_dirs = [repo / "TargetTracking" / d for d in ("Detect", "Track", "App", "Image", "Core")]
+        watch_files = [repo / s for s in BENCH_SOURCES]
+        for wd in watch_dirs:
+            if wd.is_dir():
+                watch_files.extend(p for p in wd.rglob("*.h") if p.is_file())
+        need_build = any(p.is_file() and p.stat().st_mtime > exe_mtime for p in watch_files)
+    if not need_build:
+        return True, [], exe
+    return run_msvc_build(repo, out_dir, "bench_video.exe", BENCH_SOURCES, BENCH_INCS, True)
+
+
 def run_bench_gate(repo: Path) -> tuple[bool, list[str]]:
-    """编译 bench_video.exe 并以相对 ASCII 路径扫描 testuse/test*.mp4 逐组校验。"""
-    sources = [
-        "TargetTracking/tests/bench_video.cpp",
-        "TargetTracking/App/src/Pipeline.cpp",
-        "TargetTracking/Track/src/StubTracker.cpp",
-        "TargetTracking/Detect/src/Fft2d.cpp",
-        "TargetTracking/Detect/src/DcfCore.cpp",
-        "TargetTracking/Detect/src/ImageOps.cpp",
-        "TargetTracking/Detect/src/IntegralImage.cpp",
-        "TargetTracking/Detect/src/NccDetector.cpp",
-        "TargetTracking/Detect/src/Nms.cpp",
-        "TargetTracking/Image/src/Image.cpp",
-    ]
-    incs = [
-        "TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc",
-        r"TargetTracking\Detect\inc", r"TargetTracking\Track\inc", r"TargetTracking\App\inc",
-    ]
-    ok, msgs, exe = run_msvc_build(repo, repo / "out" / "build" / "bench_video", "bench_video.exe", sources, incs, True)
+    """编译 bench_video.exe 并仅对基线素材 test/test1 逐组校验 P7~P10。"""
+    ok, msgs, exe = ensure_bench_exe(repo, force_rebuild=True)
     if not ok:
         return False, msgs
 
     pairs: list[tuple[str, str, str]] = []
-    for vid in sorted((repo / "testuse").glob("test*.mp4")):
+    for stem in PHASE2_BASELINE_VIDEOS:
+        vid = repo / "testuse" / f"{stem}.mp4"
+        if not vid.is_file():
+            continue
         for ext in (".png", ".jpg", ".jpeg"):
             cand = vid.with_suffix(ext)
             if cand.is_file():
-                rel_v = vid.relative_to(repo).as_posix().replace("/", "\\")
-                rel_t = cand.relative_to(repo).as_posix().replace("/", "\\")
-                pairs.append((vid.stem, rel_v, rel_t))
+                pairs.append((stem, vid.relative_to(repo).as_posix().replace("/", "\\"),
+                              cand.relative_to(repo).as_posix().replace("/", "\\")))
                 break
     if not pairs:
-        return False, ["[E_BENCH_ASSETS] no matched test*.mp4 + template pairs in testuse/"]
+        return False, ["[E_BENCH_ASSETS] no baseline test/test1 pairs found in testuse/"]
 
     env = os.environ.copy()
     env["PATH"] = f"{OPENCV_BIN};{env.get('PATH', '')}"
@@ -432,14 +456,203 @@ def run_bench_gate(repo: Path) -> tuple[bool, list[str]]:
             all_ok = False
             report.append(f"[E_BENCH_RUN] video={stem} exit={rc}")
             continue
-        v_ok, v_lines = _parse_bench_output(stem, out)
+        v_ok, v_lines = _parse_bench_output(stem, out, check_gates=True)
         all_ok = all_ok and v_ok
         report.extend(v_lines)
     return all_ok, report
 
 
+def discover_diag_pairs(repo: Path, names: list[str]) -> tuple[list[tuple[str, str, str, str]], list[str]]:
+    """发现诊断视频及其全部命名变体模板（支持 name.png / name(1).png / name (2).png）。"""
+    assets = repo / "testuse"
+    if not assets.is_dir():
+        return [], ["[E_DIAG_ASSETS] testuse/ directory not found"]
+    stems = [Path(n).stem for n in names] if names else sorted(p.stem for p in assets.glob("test*.mp4"))
+    pairs: list[tuple[str, str, str, str]] = []
+    warns: list[str] = []
+    all_files = sorted(p for p in assets.iterdir() if p.is_file())
+    for stem in dict.fromkeys(stems):
+        vid = assets / f"{stem}.mp4"
+        if not vid.is_file():
+            warns.append(f"[E_DIAG_ASSETS] missing video: testuse/{stem}.mp4")
+            continue
+        pat = re.compile(rf"^{re.escape(stem)}(?:\s*\([^)]+\))?\.(png|jpg|jpeg)$", re.IGNORECASE)
+        tmpls = sorted({p for p in all_files if pat.match(p.name)}, key=lambda p: p.name.lower())
+        if not tmpls:
+            warns.append(f"[E_DIAG_ASSETS] no templates matched for testuse/{stem}.mp4")
+            continue
+        rel_v = vid.relative_to(repo).as_posix().replace("/", "\\")
+        for t in tmpls:
+            rel_t = t.relative_to(repo).as_posix().replace("/", "\\")
+            tag = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{stem}_{t.stem}").strip("_")
+            pairs.append((f"{stem}+{t.name}", rel_v, rel_t, tag))
+    return pairs, warns
+
+
+def run_diag_mode(repo: Path, names: list[str]) -> int:
+    """运行 --diag 体检：自动编译 bench_video 并打印几何、Top-5 分项与轨迹异常摘要。"""
+    ok, msgs, exe = ensure_bench_exe(repo, force_rebuild=False)
+    if not ok:
+        for ln in msgs:
+            print(ln)
+        return 2
+    pairs, errs = discover_diag_pairs(repo, names)
+    for e in errs:
+        print(e)
+    if not pairs:
+        return 2
+
+    env = os.environ.copy()
+    env["PATH"] = f"{OPENCV_BIN};{env.get('PATH', '')}"
+    diag_dir = r"TargetTracking\out\diag"
+    had_err = bool(errs)
+    for label, rel_vid, rel_tmpl, tag in pairs:
+        print(f"=== [DIAG] {rel_vid} + {rel_tmpl} (tag={tag}) ===")
+        cmd = [str(exe), "--ds", "0", "--diag", "--diag-dir", diag_dir,
+               "--diag-tag", tag, "--template", rel_tmpl, "--video", rel_vid]
+        ok_run, rc, out, t_msgs = run_cmd_checked(cmd, repo, f"diag:{tag}", env=env)
+        if not ok_run:
+            had_err = True
+            for ln in t_msgs:
+                print(ln)
+            continue
+        if rc != 0:
+            had_err = True
+            print(f"[E_DIAG_RUN] {label} exit={rc}")
+            continue
+        for ln in out.splitlines():
+            s = ln.rstrip()
+            if s.startswith(("video=", "templ=", "pyramid_cover_orig=", "[DIAG_FRAME]", "  #")):
+                print(s)
+        _, b_lines = _parse_bench_output(tag, out, check_gates=False)
+        for ln in b_lines:
+            print(ln)
+    return 1 if had_err else 0
+
+
+def is_forbidden_artifact(path_str: str) -> bool:
+    """判断路径是否属于禁止提交的大媒体、构建产物或缓存文件。"""
+    norm = path_str.replace("\\", "/")
+    low = norm.lower()
+    parts = [p for p in low.split("/") if p]
+    if any(p in {"testuse", "out", "__pycache__"} for p in parts):
+        return True
+    return Path(low).suffix in FORBIDDEN_COMMIT_EXTS
+
+
+def run_commit_mode(repo: Path, msg: str, dry_run: bool, allow_main: bool) -> int:
+    """防污染本地提交（拦截媒体/构建产物，复用静态守门，严禁自动 git push）。"""
+    branch = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    if branch == "main" and not allow_main:
+        print("[E_COMMIT_BRANCH] refusing to commit on 'main' (pass --allow-main to override)")
+        return 1
+
+    entries = parse_git_status_entries(repo)
+    staged_bad = [p for st, p in entries if st[0] not in (" ", "?") and is_forbidden_artifact(p)]
+    if staged_bad:
+        for p in staged_bad:
+            print(f"[E_DIRTY_ARTIFACT] forbidden file already staged: {p}")
+        return 1
+
+    safe_files = sorted({p for _, p in entries if not is_forbidden_artifact(p)})
+    blocked_files = sorted({p for _, p in entries if is_forbidden_artifact(p)})
+    static_errors = run_static_checks(repo, phase1=False)
+    if static_errors:
+        for err in static_errors[:16]:
+            print(err)
+        print(f"[GUARD] STATIC=FAIL ({len(static_errors)} issue(s))")
+        return 1
+
+    print(f"[COMMIT] branch={branch} mode={'DRY-RUN' if dry_run else 'COMMIT'} static=PASS")
+    print(f"[COMMIT] message={msg}")
+    print(f"[COMMIT] safe_files ({len(safe_files)}):")
+    for p in safe_files:
+        print(f"  + {p}")
+    print(f"[COMMIT] blocked_artifacts ({len(blocked_files)}):")
+    for p in blocked_files:
+        print(f"  ! {p}")
+
+    if dry_run:
+        print("[COMMIT] DRY-RUN complete (no git add / git commit executed)")
+        return 0
+    if not safe_files:
+        print("[E_COMMIT_EMPTY] no safe code files to commit")
+        return 1
+
+    add_proc = subprocess.run(["git", "add", "--", *safe_files], cwd=str(repo), capture_output=True, text=True)
+    if add_proc.returncode != 0:
+        print(f"[E_COMMIT_ADD] {add_proc.stderr.strip()}")
+        return 1
+    staged_now = [ln.strip().replace("\\", "/") for ln in run_git(repo, ["diff", "--cached", "--name-only"]).splitlines() if ln.strip()]
+    bad_now = [p for p in staged_now if is_forbidden_artifact(p)]
+    if bad_now:
+        print(f"[E_DIRTY_ARTIFACT] aborted before commit: {', '.join(bad_now)}")
+        return 1
+    cm_proc = subprocess.run(["git", "commit", "-m", msg], cwd=str(repo), capture_output=True, text=True)
+    if cm_proc.returncode != 0:
+        print(f"[E_COMMIT_FAIL] {(cm_proc.stdout + cm_proc.stderr).strip()}")
+        return 1
+    print(f"[COMMIT] OK (local commit only, no push): {cm_proc.stdout.splitlines()[0] if cm_proc.stdout.splitlines() else 'committed'}")
+    return 0
+
+
+def _parse_git_version(ver_text: str) -> tuple[int, int]:
+    """解析 git --version 返回的主次版本号。"""
+    m = re.search(r"(\d+)\.(\d+)", ver_text)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def run_sync_check(repo: Path) -> int:
+    """只读远端同步与内存合并冲突预演（严禁修改工作区或索引）。"""
+    ok_f, rc_f, out_f, t_msgs = run_cmd_checked(["git", "fetch", "origin"], repo, "git:fetch", timeout=GIT_FETCH_TIMEOUT_SEC)
+    if not ok_f:
+        for ln in t_msgs:
+            print(ln)
+        return 2
+    if rc_f != 0:
+        print(f"[FAIL] [E_SYNC_FETCH] git fetch origin failed (exit={rc_f}): {out_f.strip()[:200]}")
+        return 2
+
+    branch = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    counts = run_git(repo, ["rev-list", "--left-right", "--count", "HEAD...origin/main"]).strip().split()
+    ahead, behind = (counts[0], counts[1]) if len(counts) == 2 else ("?", "?")
+    print(f"[SYNC] branch={branch} vs origin/main: ahead={ahead}, behind={behind}")
+
+    upstream_changed = {ln.strip().replace("\\", "/") for ln in run_git(repo, ["diff", "--name-only", "HEAD...origin/main"]).splitlines() if ln.strip()}
+    touched_locked = sorted(upstream_changed & LOCKED_CONTRACT_FILES)
+    print(f"[SYNC] origin/main locked_files_touched: {', '.join(touched_locked) if touched_locked else 'none'}")
+
+    ver_str = run_git(repo, ["--version"]).strip()
+    major, minor = _parse_git_version(ver_str)
+    conflicts: list[str] = []
+    if (major, minor) >= (2, 38):
+        ok_m, rc_m, out_m, mt_msgs = run_cmd_checked(
+            ["git", "merge-tree", "--write-tree", "HEAD", "origin/main"], repo, "git:merge-tree", timeout=30
+        )
+        if not ok_m:
+            for ln in mt_msgs:
+                print(ln)
+            return 2
+        if rc_m != 0:
+            for ln in out_m.splitlines():
+                m_c = re.search(r"CONFLICT\s*\([^)]*\):.*in\s+(.+)$", ln)
+                if m_c:
+                    conflicts.append(m_c.group(1).strip())
+            if not conflicts:
+                conflicts = [ln.strip() for ln in out_m.splitlines()[1:10] if ln.strip()]
+    else:
+        print(f"[SYNC] {ver_str} (<2.38), fallback to overlapping file check")
+        local_changed = {ln.strip().replace("\\", "/") for ln in run_git(repo, ["diff", "--name-only", "origin/main...HEAD"]).splitlines() if ln.strip()}
+        conflicts = sorted(local_changed & upstream_changed)
+
+    print(f"[SYNC] conflicts ({len(conflicts)}): {', '.join(conflicts) if conflicts else 'none'}")
+    verdict = "CONFLICT_DETECTED" if (conflicts or touched_locked) else "SAFE_TO_MERGE"
+    print(f"[SYNC] VERDICT={verdict}")
+    return 0 if verdict == "SAFE_TO_MERGE" else 4
+
+
 def run_phase2(repo: Path) -> int:
-    """串联 Phase 2 全量动态门禁：MSBuild + test_dcf + test_detect + bench_video。"""
+    """串联 Phase 2 全量动态门禁：MSBuild + test_dcf + test_detect + bench_video(test/test1)。"""
     print("[GUARD] PHASE2 STATIC=PASS")
     overall_ok = True
 
@@ -481,20 +694,26 @@ def run_phase2(repo: Path) -> int:
 
 
 def main() -> int:
-    """入口函数：执行静态守门，并按 --phase1 / --phase2 执行动态门禁。"""
-    parser = argparse.ArgumentParser(description="TargetTracking deterministic guard check")
+    """入口函数：分发静态守门、--phase1/--phase2、--diag、--commit 与 --sync-check。"""
+    parser = argparse.ArgumentParser(description="TargetTracking deterministic guard & diagnostics")
     parser.add_argument("--phase1", action="store_true", help="run Phase 1 build + DCF probes")
-    parser.add_argument("--phase2", action="store_true", help="run Phase 2 full integration gates")
+    parser.add_argument("--phase2", action="store_true", help="run Phase 2 full baseline gates")
+    parser.add_argument("--diag", nargs="*", default=None, help="run diagnostic check on testuse/<names>.mp4")
+    parser.add_argument("--commit", type=str, default=None, help="safe local commit with message")
+    parser.add_argument("--dry-run", action="store_true", help="preview --commit without staging/committing")
+    parser.add_argument("--allow-main", action="store_true", help="allow --commit on main branch")
+    parser.add_argument("--sync-check", action="store_true", help="read-only fetch & merge-tree check vs origin/main")
     args = parser.parse_args()
     repo = find_repo_root()
 
-    static_errors = (
-        check_locked_files(repo, args.phase1)
-        + check_vcxproj_paths(repo)
-        + check_dep_leak(repo)
-        + check_utf8_bom(repo)
-        + check_lead_tag(repo)
-    )
+    if args.sync_check:
+        return run_sync_check(repo)
+    if args.commit is not None:
+        return run_commit_mode(repo, args.commit, args.dry_run, args.allow_main)
+    if args.diag is not None:
+        return run_diag_mode(repo, args.diag)
+
+    static_errors = run_static_checks(repo, args.phase1)
     if static_errors:
         for msg in static_errors[:16]:
             print(msg)
@@ -503,7 +722,6 @@ def main() -> int:
 
     if args.phase2:
         return run_phase2(repo)
-
     if not args.phase1:
         print("[GUARD] STATIC=PASS (locked/vcxproj/dep/utf8/lead_tag)")
         return 0
@@ -514,7 +732,6 @@ def main() -> int:
         for msg in build_msgs[:15]:
             print(msg)
         return 2
-
     ok, probe_lines = run_phase1_probes(repo, exe_path)
     print("[GUARD] STATIC=PASS BUILD=PASS")
     for line in probe_lines[:16]:

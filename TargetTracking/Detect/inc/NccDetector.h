@@ -24,6 +24,15 @@ public:
         int refineRadius = 3;
     };
 
+    struct DiagCand {
+        tt::BBox box{};
+        float grayNcc = 0.0f;
+        float gradNcc = 0.0f;
+        float hogSim = 0.0f;
+        float gyRatio = 0.0f;
+        float finalScore = 0.0f;
+    };
+
     NccDetector() = default;
     explicit NccDetector(const Config& cfg) : cfg_(cfg) {}
 
@@ -37,6 +46,9 @@ public:
     void syncTrackState(const tt::Image& frame, const tt::Rect& box, int state);
     void resetDcf();
     int duplicateSkipCount() const { return dupSkipCount_; }
+    void setDiagEnabled(bool enabled);
+    const std::vector<DiagCand>& lastFullScanDiag() const;
+    float initGyRatio() const;
 
 private:
     struct PreparedTemplate {
@@ -99,6 +111,9 @@ private:
     bool usingInitCoarse_ = true;
     int dupSkipCount_ = 0;
     int fullGradGate_ = 0;
+    bool diagEnabled_ = false;
+    float initGyRatio_ = 0.0f;
+    mutable std::vector<DiagCand> lastFullScanDiag_;
 
     mutable tt::detect::IntegralImage integral_;
     mutable tt::detect::IntegralImage gradIntegral_;
@@ -131,7 +146,12 @@ private:
                             const PreparedTemplate& pt,
                             const tt::Image& templGrad,
                             int x, int y, double sGray) const;
-    void rerankWithHog(const tt::Image& baseImg, std::vector<tt::BBox>& candidates) const;
+    void rerankWithHog(const tt::Image& baseImg, std::vector<tt::BBox>& candidates,
+                       std::vector<tt::BBox>* diagAllRanked = nullptr) const;
+    static float computeGyRatio(const tt::Image& img);
+    void recordFullScanDiag(const tt::Image& baseImg, const tt::Rect& region,
+                            const std::vector<tt::BBox>& diagRanked,
+                            const std::vector<Candidate>& coarseCands) const;
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame);
     bool isDuplicateFrame(const tt::Image& frame);
     double bestPrototypeHogSim(const std::vector<float>& hog) const;

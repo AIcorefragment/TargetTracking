@@ -13,6 +13,41 @@ void NccDetector::setScoreThreshold(double threshold) {
     cfg_.scoreThreshold = std::clamp(threshold, -1.0, 1.0);
 }
 
+void NccDetector::setDiagEnabled(bool enabled) {
+    diagEnabled_ = enabled;
+    if (!enabled) {
+        lastFullScanDiag_.clear();
+    }
+}
+
+const std::vector<NccDetector::DiagCand>& NccDetector::lastFullScanDiag() const {
+    return lastFullScanDiag_;
+}
+
+float NccDetector::initGyRatio() const {
+    return initGyRatio_;
+}
+
+// 计算图像内部垂直/水平梯度均值比 mean(|Gy|) / (mean(|Gx|) + 1e-3)，零颜色特征
+float NccDetector::computeGyRatio(const Image& img) {
+    if (img.width < 3 || img.height < 3 ||
+        img.data.size() < static_cast<size_t>(img.width) * static_cast<size_t>(img.height)) {
+        return 0.0f;
+    }
+    int64_t sumGx = 0;
+    int64_t sumGy = 0;
+    for (int y = 1; y < img.height - 1; ++y) {
+        for (int x = 1; x < img.width - 1; ++x) {
+            sumGx += std::abs(static_cast<int>(img.at(x + 1, y)) - static_cast<int>(img.at(x - 1, y)));
+            sumGy += std::abs(static_cast<int>(img.at(x, y + 1)) - static_cast<int>(img.at(x, y - 1)));
+        }
+    }
+    const double cnt = static_cast<double>(img.width - 2) * static_cast<double>(img.height - 2);
+    const float meanGx = static_cast<float>(static_cast<double>(sumGx) / cnt);
+    const float meanGy = static_cast<float>(static_cast<double>(sumGy) / cnt);
+    return meanGy / (meanGx + 1e-3f);
+}
+
 NccDetector::PreparedTemplate NccDetector::prepareTemplate(const Image& img, double scale) {
     if (img.width <= 0 || img.height <= 0 ||
         img.data.size() < static_cast<size_t>(img.width) * static_cast<size_t>(img.height) ||
@@ -53,6 +88,8 @@ void NccDetector::setTemplate(const Image& templ) {
     lostScanCount_ = 0;
     usingInitCoarse_ = true;
     dupSkipCount_ = 0;
+    initGyRatio_ = 0.0f;
+    lastFullScanDiag_.clear();
     coarseScales_.clear();
     pyramidLevels_ = 1;
     resetDcf();
@@ -64,6 +101,7 @@ void NccDetector::setTemplate(const Image& templ) {
 
     initTempl_ = templ;
     rawTempl_ = templ;
+    initGyRatio_ = computeGyRatio(initTempl_);
     hogW_ = (templ.height >= templ.width) ? 32 : 64;
     hogH_ = (templ.height >= templ.width) ? 64 : 32;
     initHog_ = tt::detect::computeHogDescriptor(initTempl_, hogW_, hogH_);
@@ -577,7 +615,8 @@ double NccDetector::rescoreCandidate(const Image& frame,
 }
 
 // 仅对底层细尺度少量候选框做去均值 HOG 非抬分压制与排序，杜绝背景假阳性抬分
-void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candidates) const {
+void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candidates,
+                                std::vector<BBox>* diagAllRanked) const {
     if (candidates.empty() || (rawHog_.empty() && prototypes_.empty())) return;
 
     // 先按当前得分降序保留前 12 个候选，控制每帧 HOG 耗时不影响 T5a/T5b 达标
@@ -589,7 +628,9 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
 
     struct RankedBox { BBox box; double rankKey; };
     std::vector<RankedBox> kept;
+    std::vector<RankedBox> diagAll;
     kept.reserve(candidates.size());
+    if (diagAllRanked) diagAll.reserve(candidates.size());
     for (auto b : candidates) {
         double sHog = 0.0;
         Image patch = tt::detect::cropImage(baseImg, b.rect);
@@ -609,8 +650,10 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
             }
             b.score = std::clamp(score, -1.0, 1.0);
         }
+        RankedBox rb{ b, b.score + 0.01 * sHog };
+        if (diagAllRanked) diagAll.push_back(rb);
         if (b.score >= cfg_.scoreThreshold) {
-            kept.push_back(RankedBox{ b, b.score + 0.01 * sHog });
+            kept.push_back(rb);
         }
     }
 
@@ -618,6 +661,57 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
         [](const RankedBox& a, const RankedBox& b) { return a.rankKey > b.rankKey; });
     candidates.clear();
     for (const auto& item : kept) candidates.push_back(item.box);
+
+    if (diagAllRanked) {
+        std::sort(diagAll.begin(), diagAll.end(),
+            [](const RankedBox& a, const RankedBox& b) { return a.rankKey > b.rankKey; });
+        diagAllRanked->clear();
+        for (const auto& item : diagAll) diagAllRanked->push_back(item.box);
+    }
+}
+
+// 仅在 diagEnabled_==true 的全图 LOST 路径记录 Top-5 候选真实分项，不影响实际检测返回值
+void NccDetector::recordFullScanDiag(const Image& baseImg, const Rect& region,
+                                     const std::vector<BBox>& diagRanked,
+                                     const std::vector<Candidate>& coarseCands) const {
+    std::vector<BBox> pool = diagRanked;
+    // 补充未进入 fine 的其余粗候选做同样 HOG 压分，便于诊断低分/次峰分布
+    std::vector<BBox> extraPool;
+    for (const auto& c : coarseCands) {
+        bool dup = false;
+        for (const auto& existing : pool) {
+            if (tt::detect::computeIoU(c.box.rect, existing.rect) > cfg_.nmsIoU) { dup = true; break; }
+        }
+        if (!dup) extraPool.push_back(c.box);
+    }
+    if (!extraPool.empty()) {
+        std::vector<BBox> extraRanked;
+        rerankWithHog(baseImg, extraPool, &extraRanked);
+        pool.insert(pool.end(), extraRanked.begin(), extraRanked.end());
+    }
+
+    std::vector<BBox> dedup = tt::detect::nms(std::move(pool), cfg_.nmsIoU);
+    if (dedup.size() > 5u) dedup.resize(5u);
+
+    Image rawGrad = tt::detect::computeGradMag(rawTempl_);
+    lastFullScanDiag_.clear();
+    lastFullScanDiag_.reserve(dedup.size());
+    for (const auto& b : dedup) {
+        Image tight = tt::detect::cropImage(baseImg, b.rect);
+        if (tight.width <= 0 || tight.height <= 0) continue;
+        Image resized = (tight.width == rawTempl_.width && tight.height == rawTempl_.height)
+            ? tight : tt::resizeBilinear(tight, rawTempl_.width, rawTempl_.height);
+        std::vector<float> candHog = tt::detect::computeHogDescriptor(tight, hogW_, hogH_);
+
+        DiagCand dc;
+        dc.box = BBox{ { b.rect.x + region.x, b.rect.y + region.y, b.rect.w, b.rect.h }, b.score };
+        dc.grayNcc = static_cast<float>(znccPatch(resized, rawTempl_));
+        dc.gradNcc = static_cast<float>(znccPatch(tt::detect::computeGradMag(resized), rawGrad));
+        dc.hogSim = static_cast<float>(bestPrototypeHogSim(candHog));
+        dc.gyRatio = computeGyRatio(tight);
+        dc.finalScore = static_cast<float>(b.score);
+        lastFullScanDiag_.push_back(dc);
+    }
 }
 
 // 顶层粗扫跨尺度空间去重并截取 Top-K 候选
@@ -894,6 +988,7 @@ std::vector<BBox> NccDetector::refineFineScales(const Image& baseImg, const Cand
 }
 
 std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegion) {
+    if (diagEnabled_) lastFullScanDiag_.clear();
     if (coarseScales_.empty()) return {};
     if (frame.width <= 0 || frame.height <= 0 ||
         frame.data.size() < static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height)) {
@@ -971,7 +1066,11 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
             ++extraAdded;
         }
     }
-    rerankWithHog(framePyr[0], finalCandidates);
+    std::vector<BBox> diagRanked;
+    rerankWithHog(framePyr[0], finalCandidates, diagEnabled_ ? &diagRanked : nullptr);
+    if (diagEnabled_ && !dcfActive_) {
+        recordFullScanDiag(framePyr[0], region, diagRanked, curCandidates);
+    }
 
     // 4. 从 roi 局部坐标还原到整帧坐标，NMS 后按分降序返回最多 Top-3 候选
     for (auto& b : finalCandidates) {

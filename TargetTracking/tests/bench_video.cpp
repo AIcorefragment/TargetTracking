@@ -37,6 +37,12 @@ struct BenchConfig {
     double high = 0.60;
     std::string templatePath;
     std::string videoPath;
+    double videoFps = 0.0;
+    int videoFrameCount = 0;
+    bool diag = false;
+    bool maxFramesSet = false;
+    std::string diagDir;
+    std::string diagTag;
 };
 
 // f >= 200 期间连续 state == 1 段落摘要
@@ -208,8 +214,12 @@ bool parseArgs(int argc, char* argv[], BenchConfig& cfg) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--no-update") cfg.noUpdate = true;
+            else if (arg == "--diag") cfg.diag = true;
             else if (arg == "--ds") { if (auto* v = needVal(i, arg)) cfg.ds = std::max(0, std::stoi(v)); else return false; }
-            else if (arg == "--max-frames") { if (auto* v = needVal(i, arg)) cfg.maxFrames = std::stoi(v); else return false; }
+            else if (arg == "--max-frames") {
+                if (auto* v = needVal(i, arg)) { cfg.maxFrames = std::stoi(v); cfg.maxFramesSet = true; }
+                else return false;
+            }
             else if (arg == "--alpha") { if (auto* v = needVal(i, arg)) cfg.alpha = std::stod(v); else return false; }
             else if (arg == "--beta") { if (auto* v = needVal(i, arg)) cfg.beta = std::stod(v); else return false; }
             else if (arg == "--ncc") { if (auto* v = needVal(i, arg)) cfg.ncc = std::stod(v); else return false; }
@@ -217,6 +227,8 @@ bool parseArgs(int argc, char* argv[], BenchConfig& cfg) {
             else if (arg == "--high") { if (auto* v = needVal(i, arg)) cfg.high = std::stod(v); else return false; }
             else if (arg == "--template") { if (auto* v = needVal(i, arg)) cfg.templatePath = v; else return false; }
             else if (arg == "--video") { if (auto* v = needVal(i, arg)) cfg.videoPath = v; else return false; }
+            else if (arg == "--diag-dir") { if (auto* v = needVal(i, arg)) cfg.diagDir = v; else return false; }
+            else if (arg == "--diag-tag") { if (auto* v = needVal(i, arg)) cfg.diagTag = v; else return false; }
             else {
                 std::cerr << "Unknown option: " << arg << "\n";
                 return false;
@@ -330,12 +342,110 @@ void recordAllSegmentsAndAnomalies(int frameIdx, uint8_t state, double score,
     trk.prevState = static_cast<int>(state);
 }
 
+// 计算两矩形 IoU（用于非重叠主次峰差值计算）
+double computeRectIoU(const tt::Rect& a, const tt::Rect& b) {
+    int x1 = std::max(a.x, b.x);
+    int y1 = std::max(a.y, b.y);
+    int x2 = std::min(a.x + a.w, b.x + b.w);
+    int y2 = std::min(a.y + a.h, b.y + b.h);
+    double inter = static_cast<double>(std::max(0, x2 - x1)) * std::max(0, y2 - y1);
+    double areaA = static_cast<double>(std::max(0, a.w)) * std::max(0, a.h);
+    double areaB = static_cast<double>(std::max(0, b.w)) * std::max(0, b.h);
+    double uni = areaA + areaB - inter;
+    return (uni > 0.0) ? (inter / uni) : 0.0;
+}
+
+// 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围
+void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float initGyRatio) {
+    NccDetector::Config dcfg;
+    int minW = 0, minH = 0, maxW = 0, maxH = 0;
+    for (double s = dcfg.minScale; s <= dcfg.maxScale + 1e-6; s += dcfg.coarseScaleStep) {
+        int sw = static_cast<int>(std::lround(templDs.width * s));
+        int sh = static_cast<int>(std::lround(templDs.height * s));
+        if (std::min(sw, sh) < dcfg.minTemplateDim) continue;
+        if (minW == 0) { minW = sw; minH = sh; }
+        maxW = sw;
+        maxH = sh;
+    }
+    double hwRatio = (cfg.templW > 0) ? (static_cast<double>(cfg.templH) / cfg.templW) : 0.0;
+    std::cout << "=== Diag Geometry ===\n"
+              << std::fixed << std::setprecision(2)
+              << "video=" << cfg.videoW << "x" << cfg.videoH << " @ " << cfg.videoFps
+              << " fps (" << cfg.videoFrameCount << " frames)\n"
+              << "templ=" << cfg.templW << "x" << cfg.templH << " (h/w=" << hwRatio
+              << ") | auto_ds=" << cfg.ds << " | templ_ds=" << templDs.width << "x" << templDs.height
+              << " | initGyRatio=" << std::setprecision(3) << initGyRatio << "\n"
+              << "pyramid_cover_orig=" << minW * cfg.ds << "x" << minH * cfg.ds
+              << " .. " << maxW * cfg.ds << "x" << maxH * cfg.ds
+              << " (scales 0.50..1.50 step 0.05, minDim=" << dcfg.minTemplateDim << ")\n";
+}
+
+// 打印关键帧 Top-5 候选分项表及非重叠主次峰差值
+void printDiagTop5(int frameIdx, const std::string& label, int ds, const tt::TrackResult& r,
+                   const std::vector<NccDetector::DiagCand>& cands) {
+    bool hasMargin = false;
+    double margin = 0.0;
+    if (!cands.empty()) {
+        for (size_t i = 1; i < cands.size(); ++i) {
+            if (computeRectIoU(cands[0].box.rect, cands[i].box.rect) < 0.2) {
+                margin = static_cast<double>(cands[0].finalScore) - cands[i].finalScore;
+                hasMargin = true;
+                break;
+            }
+        }
+    }
+    std::cout << "[DIAG_FRAME] f=" << frameIdx << " (" << label << ") state=" << static_cast<int>(r.state)
+              << " cands=" << cands.size() << " margin=";
+    if (hasMargin) std::cout << std::fixed << std::setprecision(3) << margin << "\n";
+    else std::cout << "N/A\n";
+    size_t limit = std::min<size_t>(5, cands.size());
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& c = cands[i];
+        std::cout << "  #" << (i + 1) << " box=(" << c.box.rect.x * ds << "," << c.box.rect.y * ds << ","
+                  << c.box.rect.w * ds << "x" << c.box.rect.h * ds << ") "
+                  << std::fixed << std::setprecision(3)
+                  << "final=" << c.finalScore << " gray=" << c.grayNcc << " grad=" << c.gradNcc
+                  << " hog=" << c.hogSim << " gyRatio=" << c.gyRatio << "\n";
+    }
+}
+
+// 在关键帧绘制 Top-3 候选框与分项标注并保存 JPG
+void saveDiagSnapshot(const cv::Mat& frame, const std::vector<NccDetector::DiagCand>& cands,
+                      const tt::Rect& fallbackOrigBox, int ds, const std::string& outPath) {
+    cv::Mat vis = frame.clone();
+    const cv::Scalar colors[3] = {{0, 255, 0}, {0, 255, 255}, {0, 0, 255}};
+    size_t count = std::min<size_t>(3, cands.size());
+    for (size_t i = 0; i < count; ++i) {
+        const auto& c = cands[i];
+        cv::Rect rc(c.box.rect.x * ds, c.box.rect.y * ds, c.box.rect.w * ds, c.box.rect.h * ds);
+        cv::rectangle(vis, rc, colors[i], 2);
+        std::ostringstream oss;
+        oss << "#" << (i + 1) << std::fixed << std::setprecision(2)
+            << " f=" << c.finalScore << " g=" << c.grayNcc
+            << " gr=" << c.gradNcc << " h=" << c.hogSim;
+        cv::putText(vis, oss.str(), cv::Point(rc.x, std::max(18, rc.y - 6)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, colors[i], 1, cv::LINE_AA);
+    }
+    if (count == 0 && fallbackOrigBox.w > 0 && fallbackOrigBox.h > 0) {
+        cv::Rect rc(fallbackOrigBox.x, fallbackOrigBox.y, fallbackOrigBox.w, fallbackOrigBox.h);
+        cv::rectangle(vis, rc, colors[0], 2);
+        cv::putText(vis, "DCF_LOCK", cv::Point(rc.x, std::max(18, rc.y - 6)),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, colors[0], 1, cv::LINE_AA);
+    }
+    cv::imwrite(outPath, vis);
+}
+
 // 逐帧运行检测与跟踪流水线，由 syncTrackState 驱动双引擎与原型库
 BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt::Image& templ,
                         std::vector<SampleRow>& samples) {
     NccDetector detector;
     detector.setTemplate(templ);
     detector.setScoreThreshold(cfg.ncc);
+    if (cfg.diag) {
+        detector.setDiagEnabled(true);
+        printDiagGeometry(cfg, templ, detector.initGyRatio());
+        if (!cfg.diagDir.empty()) std::filesystem::create_directories(cfg.diagDir);
+    }
     LoggingDetector logged(&detector);
 
     StubTracker tracker;
@@ -348,8 +458,9 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
 
     BenchStats st;
     int prevState = -1, curAcceptStreak = 0;
-    bool inInitAccept = true, inLateSeg = false;
+    bool inInitAccept = true, inLateSeg = false, seenFirstLock = false;
     AnomalyTracker anomalyTrk;
+    std::string tag = cfg.diagTag.empty() ? std::filesystem::path(cfg.videoPath).stem().string() : cfg.diagTag;
     cv::Mat frame;
 
     while ((cfg.maxFrames <= 0 || st.totalFrames < cfg.maxFrames) && cap.read(frame)) {
@@ -368,7 +479,22 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
         recordLateFrame(st.totalFrames, r.state, logged.lastTopScore, origBox, st, inLateSeg);
         recordAllSegmentsAndAnomalies(st.totalFrames, r.state, logged.lastTopScore, r.rect, origBox, st, anomalyTrk);
 
-        // 每 20 帧记录一次原视频尺度坐标与最高分
+        if (cfg.diag) {
+            const int f = st.totalFrames;
+            const bool isFirstLock = (!seenFirstLock && r.state == 1);
+            if (isFirstLock) seenFirstLock = true;
+            const bool isKey = (f == 0 || f == 30 || f == 60 || isFirstLock);
+            if (isKey) {
+                std::string lbl = isFirstLock ? (f == 0 ? "f0+FIRST_LOCK" : "FIRST_LOCK") : ("f" + std::to_string(f));
+                printDiagTop5(f, lbl, cfg.ds, r, detector.lastFullScanDiag());
+            }
+            if (!cfg.diagDir.empty()) {
+                std::filesystem::path dir(cfg.diagDir);
+                if (f == 0) saveDiagSnapshot(frame, detector.lastFullScanDiag(), origBox, cfg.ds, (dir / (tag + "_f0.jpg")).string());
+                if (isFirstLock) saveDiagSnapshot(frame, detector.lastFullScanDiag(), origBox, cfg.ds, (dir / (tag + "_lock_f" + std::to_string(f) + ".jpg")).string());
+            }
+        }
+
         if (st.totalFrames % 20 == 0) {
             samples.push_back(SampleRow{st.totalFrames, static_cast<int>(r.state), isFull, logged.lastTopScore, origBox, ms});
         }
@@ -497,11 +623,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 获取视频分辨率并计算生效降采样倍率（ds=0 时自动自适应）
+    // 获取视频分辨率、帧率与帧数，并计算生效降采样倍率（ds=0 时自动自适应）
     int videoW = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
     int videoH = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
     cfg.videoW = (videoW > 0) ? videoW : 1280;
     cfg.videoH = (videoH > 0) ? videoH : 720;
+    cfg.videoFps = cap.get(cv::CAP_PROP_FPS);
+    cfg.videoFrameCount = static_cast<int>(std::lround(cap.get(cv::CAP_PROP_FRAME_COUNT)));
+    if (cfg.diag && !cfg.maxFramesSet) cfg.maxFrames = 0;
     cfg.templW = ref.cols;
     cfg.templH = ref.rows;
     cfg.dsAuto = (cfg.ds <= 0);
