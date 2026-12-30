@@ -60,6 +60,7 @@ DcfCore::DcfCore(const DcfConfig& cfg) : cfg_(cfg) {}
 void DcfCore::reset() {
     initialized_ = false;
     cx_ = cy_ = w_ = h_ = 0.0f;
+    vx_ = vy_ = 0.0f;
     lastPeak_ = lastApce_ = 0.0f;
     lastUpdated_ = false;
     histPeak_ = histApce_ = 0.0f;
@@ -194,12 +195,18 @@ void DcfCore::buildHannAndTarget() {
     fft::fft2d(yf_, gridW_, gridH_, false);
 }
 
-// 频域平移相关求解，输出亚像素原图位移 (outDx, outDy) 及峰值/APCE 置信度
-void DcfCore::detectTranslation(const Image& frame, float& outDx, float& outDy, float& outPeak, float& outApce) {
-    const float pad = cfg_.padding * std::sqrt(w_ * h_);
-    const float roiW = w_ + pad;
-    const float roiH = h_ + pad;
-    extractFeatures18(frame, cx_, cy_, roiW, roiH);
+// 判断当前响应是否通过 LMCF 双门控更新门槛
+bool DcfCore::passesLmcf(float peak, float apce) const {
+    bool absOk = (peak >= cfg_.minAbsPeak) && (apce >= cfg_.minAbsApce);
+    bool ratioOk = (histCount_ == 0) ||
+                   (peak >= cfg_.minPeakRatio * histPeak_ && apce >= cfg_.minApceRatio * histApce_);
+    return absOk && ratioOk;
+}
+
+// 在指定评估中心 (evalCx, evalCy) 执行单次 18 通道频域平移相关求解
+void DcfCore::evalTranslationAt(const Image& frame, float evalCx, float evalCy, float roiW, float roiH,
+                                float& outDx, float& outDy, float& outPeak, float& outApce) {
+    extractFeatures18(frame, evalCx, evalCy, roiW, roiH);
 
     const size_t gridN = static_cast<size_t>(gridW_) * static_cast<size_t>(gridH_);
     respBuf_.assign(gridN, fft::Complex{});
@@ -251,6 +258,56 @@ void DcfCore::detectTranslation(const Image& frame, float& outDx, float& outDy, 
 
     outDx = shiftX * (roiW / static_cast<float>(gridW_));
     outDy = shiftY * (roiH / static_cast<float>(gridH_));
+}
+
+// 带速度先验与 LMCF 失利回退的平移检测（应对高速运动与急停不脱靶）
+void DcfCore::detectTranslation(const Image& frame, float& outEvalCx, float& outEvalCy,
+                                float& outDx, float& outDy, float& outPeak, float& outApce) {
+    const float pad = cfg_.padding * std::sqrt(w_ * h_);
+    const float roiW = w_ + pad;
+    const float roiH = h_ + pad;
+
+    const float predDx = std::clamp(0.75f * vx_, -0.5f * roiW, 0.5f * roiW);
+    const float predDy = std::clamp(0.75f * vy_, -0.5f * roiH, 0.5f * roiH);
+    if (std::abs(predDx) <= 1.0f && std::abs(predDy) <= 1.0f) {
+        outEvalCx = cx_;
+        outEvalCy = cy_;
+        evalTranslationAt(frame, cx_, cy_, roiW, roiH, outDx, outDy, outPeak, outApce);
+        return;
+    }
+
+    // 先以速度先验中心做一次 FFT；若未过 LMCF 门槛则回退原中心并取 APCE 更高者
+    const float predCx = std::clamp(cx_ + predDx, 0.0f, static_cast<float>(frame.width - 1));
+    const float predCy = std::clamp(cy_ + predDy, 0.0f, static_cast<float>(frame.height - 1));
+    float dx1 = 0.0f, dy1 = 0.0f, peak1 = 0.0f, apce1 = 0.0f;
+    evalTranslationAt(frame, predCx, predCy, roiW, roiH, dx1, dy1, peak1, apce1);
+    if (passesLmcf(peak1, apce1)) {
+        outEvalCx = predCx;
+        outEvalCy = predCy;
+        outDx = dx1;
+        outDy = dy1;
+        outPeak = peak1;
+        outApce = apce1;
+        return;
+    }
+
+    float dx0 = 0.0f, dy0 = 0.0f, peak0 = 0.0f, apce0 = 0.0f;
+    evalTranslationAt(frame, cx_, cy_, roiW, roiH, dx0, dy0, peak0, apce0);
+    if (apce0 >= apce1) {
+        outEvalCx = cx_;
+        outEvalCy = cy_;
+        outDx = dx0;
+        outDy = dy0;
+        outPeak = peak0;
+        outApce = apce0;
+    } else {
+        outEvalCx = predCx;
+        outEvalCy = predCy;
+        outDx = dx1;
+        outDy = dy1;
+        outPeak = peak1;
+        outApce = apce1;
+    }
 }
 
 // 更新平移滤波器分子 A_[c] = yf * conj(X[c]) 与分母 B_ = sum_c |X[c]|^2
@@ -457,19 +514,19 @@ DcfOutput DcfCore::update(const Image& frame) {
     DcfOutput out;
     if (!initialized_ || !isValidFrame(frame)) return out;
 
-    // 1. 频域平移估计并更新中心位置
-    float dx = 0.0f, dy = 0.0f, peak = 0.0f, apce = 0.0f;
-    detectTranslation(frame, dx, dy, peak, apce);
-    cx_ = std::clamp(cx_ + dx, 0.0f, static_cast<float>(frame.width - 1));
-    cy_ = std::clamp(cy_ + dy, 0.0f, static_cast<float>(frame.height - 1));
+    // 1. 带速度先验与回退的频域平移估计，新中心严格基于选定评估中心叠加位移
+    const float oldCx = cx_;
+    const float oldCy = cy_;
+    float evalCx = cx_, evalCy = cy_, dx = 0.0f, dy = 0.0f, peak = 0.0f, apce = 0.0f;
+    detectTranslation(frame, evalCx, evalCy, dx, dy, peak, apce);
+    cx_ = std::clamp(evalCx + dx, 0.0f, static_cast<float>(frame.width - 1));
+    cy_ = std::clamp(evalCy + dy, 0.0f, static_cast<float>(frame.height - 1));
 
     // 2. LMCF 双门控判据（绝对门槛 + 历史均值比例门槛）
     bool absOk = (peak >= cfg_.minAbsPeak) && (apce >= cfg_.minAbsApce);
-    bool ratioOk = (histCount_ == 0) ||
-                   (peak >= cfg_.minPeakRatio * histPeak_ && apce >= cfg_.minApceRatio * histApce_);
-    bool canUpdate = absOk && ratioOk;
+    bool canUpdate = passesLmcf(peak, apce);
 
-    // 3. 若绝对置信度达标则执行 DSST 尺度估计，但模型更新严格受 canUpdate 保护
+    // 3. 若绝对置信度达标则执行 DSST 尺度估计，但模型更新与速度更新严格受 canUpdate 保护
     if (cfg_.enableScale && absOk) {
         float scaleMul = detectScale(frame);
         w_ = std::max(12.0f, w_ * scaleMul);
@@ -477,6 +534,8 @@ DcfOutput DcfCore::update(const Image& frame) {
     }
 
     if (canUpdate) {
+        vx_ = 0.6f * vx_ + 0.4f * (cx_ - oldCx);
+        vy_ = 0.6f * vy_ + 0.4f * (cy_ - oldCy);
         if (histCount_ < 5) {
             float n = static_cast<float>(histCount_);
             histPeak_ = (histPeak_ * n + peak) / (n + 1.0f);
@@ -490,6 +549,9 @@ DcfOutput DcfCore::update(const Image& frame) {
         if (cfg_.enableScale) {
             updateScaleModel(frame, false);
         }
+    } else {
+        vx_ *= 0.5f;
+        vy_ *= 0.5f;
     }
 
     lastPeak_ = peak;

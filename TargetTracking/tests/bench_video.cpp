@@ -355,11 +355,17 @@ double computeRectIoU(const tt::Rect& a, const tt::Rect& b) {
     return (uni > 0.0) ? (inter / uni) : 0.0;
 }
 
-// 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围
+// 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围（含大模板 0.35/0.42 下探）
 void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float initGyRatio) {
     NccDetector::Config dcfg;
-    int minW = 0, minH = 0, maxW = 0, maxH = 0;
+    const bool useExtraLow = (std::min(templDs.width, templDs.height) >= 36);
+    std::vector<double> scales;
+    if (useExtraLow) { scales.push_back(0.35); scales.push_back(0.42); }
     for (double s = dcfg.minScale; s <= dcfg.maxScale + 1e-6; s += dcfg.coarseScaleStep) {
+        scales.push_back(s);
+    }
+    int minW = 0, minH = 0, maxW = 0, maxH = 0;
+    for (double s : scales) {
         int sw = static_cast<int>(std::lround(templDs.width * s));
         int sh = static_cast<int>(std::lround(templDs.height * s));
         if (std::min(sw, sh) < dcfg.minTemplateDim) continue;
@@ -377,7 +383,8 @@ void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float i
               << " | initGyRatio=" << std::setprecision(3) << initGyRatio << "\n"
               << "pyramid_cover_orig=" << minW * cfg.ds << "x" << minH * cfg.ds
               << " .. " << maxW * cfg.ds << "x" << maxH * cfg.ds
-              << " (scales 0.50..1.50 step 0.05, minDim=" << dcfg.minTemplateDim << ")\n";
+              << " (scales " << (useExtraLow ? "0.35/0.42+" : "")
+              << "0.50..1.50 step 0.05, minDim=" << dcfg.minTemplateDim << ")\n";
 }
 
 // 打印关键帧 Top-5 候选分项表及非重叠主次峰差值
@@ -405,7 +412,9 @@ void printDiagTop5(int frameIdx, const std::string& label, int ds, const tt::Tra
                   << c.box.rect.w * ds << "x" << c.box.rect.h * ds << ") "
                   << std::fixed << std::setprecision(3)
                   << "final=" << c.finalScore << " gray=" << c.grayNcc << " grad=" << c.gradNcc
-                  << " hog=" << c.hogSim << " gyRatio=" << c.gyRatio << "\n";
+                  << " hog=" << c.hogSim << " gyRatio=" << c.gyRatio << " chroma=";
+        if (c.chromaSim < 0.0f) std::cout << "N/A\n";
+        else std::cout << c.chromaSim << "\n";
     }
 }
 
@@ -435,11 +444,15 @@ void saveDiagSnapshot(const cv::Mat& frame, const std::vector<NccDetector::DiagC
     cv::imwrite(outPath, vis);
 }
 
-// 逐帧运行检测与跟踪流水线，由 syncTrackState 驱动双引擎与原型库
+// 逐帧运行检测与跟踪流水线，由 syncTrackState 驱动双引擎与原型库（支持 3 通道 BGR 侧通道）
 BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt::Image& templ,
-                        std::vector<SampleRow>& samples) {
+                        const cv::Mat& colorTempl, std::vector<SampleRow>& samples) {
     NccDetector detector;
     detector.setTemplate(templ);
+    if (!colorTempl.empty() && colorTempl.channels() == 3) {
+        detector.setColorTemplate(colorTempl.data, colorTempl.cols, colorTempl.rows,
+                                  static_cast<int>(colorTempl.step));
+    }
     detector.setScoreThreshold(cfg.ncc);
     if (cfg.diag) {
         detector.setDiagEnabled(true);
@@ -461,10 +474,20 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
     bool inInitAccept = true, inLateSeg = false, seenFirstLock = false;
     AnomalyTracker anomalyTrk;
     std::string tag = cfg.diagTag.empty() ? std::filesystem::path(cfg.videoPath).stem().string() : cfg.diagTag;
-    cv::Mat frame;
+    cv::Mat frame, colorSmall;
 
     while ((cfg.maxFrames <= 0 || st.totalFrames < cfg.maxFrames) && cap.read(frame)) {
         tt::Image small = downsampleImage(matToGrayImage(frame), cfg.ds);
+        if (!colorTempl.empty() && frame.channels() == 3 && small.width > 0 && small.height > 0) {
+            if (frame.cols == small.width && frame.rows == small.height) {
+                colorSmall = frame;
+            } else {
+                cv::resize(frame, colorSmall, cv::Size(small.width, small.height), 0.0, 0.0, cv::INTER_AREA);
+            }
+            detector.setColorFrame(colorSmall.data, colorSmall.cols, colorSmall.rows,
+                                   static_cast<int>(colorSmall.step));
+        }
+
         auto t0 = Clock::now();
         tt::TrackResult r = pipeline.process(small);
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -472,6 +495,7 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
         if (!cfg.noUpdate) {
             detector.syncTrackState(small, r.rect, static_cast<int>(r.state));
         }
+        detector.clearColorFrame();
 
         bool isFull = (logged.lastRegion.w == small.width && logged.lastRegion.h == small.height);
         tt::Rect origBox{r.rect.x * cfg.ds, r.rect.y * cfg.ds, r.rect.w * cfg.ds, r.rect.h * cfg.ds};
@@ -637,8 +661,16 @@ int main(int argc, char* argv[]) {
     cfg.ds = cfg.dsAuto ? computeAdaptiveDs(cfg.videoW, cfg.templW, cfg.templH) : cfg.ds;
 
     tt::Image templ = downsampleImage(matToGrayImage(ref), cfg.ds);
+    cv::Mat colorTempl;
+    if (ref.channels() == 3 && templ.width > 0 && templ.height > 0) {
+        if (ref.cols == templ.width && ref.rows == templ.height) {
+            colorTempl = ref.clone();
+        } else {
+            cv::resize(ref, colorTempl, cv::Size(templ.width, templ.height), 0.0, 0.0, cv::INTER_AREA);
+        }
+    }
     std::vector<SampleRow> samples;
-    BenchStats stats = runBenchmark(cfg, cap, templ, samples);
+    BenchStats stats = runBenchmark(cfg, cap, templ, colorTempl, samples);
     printSummary(cfg, stats, samples);
     return (stats.totalFrames > 0) ? 0 : 1;
 }

@@ -79,6 +79,8 @@ NccDetector::PreparedTemplate NccDetector::prepareTemplate(const Image& img, dou
 void NccDetector::setTemplate(const Image& templ) {
     initTempl_ = {};
     rawTempl_ = {};
+    rawGrad_ = {};
+    rawGradValid_ = false;
     lastGoodTempl_ = {};
     initHog_.clear();
     rawHog_.clear();
@@ -92,6 +94,13 @@ void NccDetector::setTemplate(const Image& templ) {
     lastFullScanDiag_.clear();
     coarseScales_.clear();
     pyramidLevels_ = 1;
+    hasColorTempl_ = false;
+    colorTemplSplit_ = false;
+    colorTemplTopValid_ = false;
+    colorTemplBotValid_ = false;
+    colorTemplHistTop_.fill(0.0f);
+    colorTemplHistBot_.fill(0.0f);
+    clearColorFrame();
     resetDcf();
 
     if (templ.width <= 0 || templ.height <= 0 ||
@@ -348,6 +357,10 @@ std::vector<BBox> NccDetector::detectWithDcf(const Image& frame) {
         verifyDcfAgainstInit(frame, clipped, lastVerifyHog_, lastVerifyNcc_);
         // 实测随机背景中央 70% 灰度相关中位数≈0.13（无区分力），故以 HOG 为主判据、NCC 仅辅助极低分兜底
         bool verifyFailed = (lastVerifyHog_ < 0.06) || (lastVerifyHog_ < 0.10 && lastVerifyNcc_ < 0.08);
+        // 垂直自相似柱状物验身兜底：命中时计为一次验身失败，防止漂移吸附到门框/柱体
+        if (isVerticalPillarLike(frame, clipped)) {
+            verifyFailed = true;
+        }
         verifyFailStreak_ = verifyFailed ? (verifyFailStreak_ + 1) : 0;
     }
 
@@ -604,8 +617,8 @@ double NccDetector::rescoreCandidate(const Image& frame,
     // 2. 融合灰度分与梯度分
     double fused = fuseGrayGrad(sGray, sGrad, gradValid);
 
-    // 3. 全局融合分达标时结合 2x2 截断分抗遮挡，避免纯背景树干误检分抬升
-    if (pt.width >= 32 && pt.height >= 32 && fused >= 0.15) {
+    // 3. 全局融合分处于中低置信区间时结合 2x2 截断分抗遮挡，高置信（>=0.90）无遮挡直接跳过提速
+    if (pt.width >= 32 && pt.height >= 32 && fused >= 0.15 && fused < 0.90) {
         double partScore = nccPartTrimmed(frame, integral, pt, x, y);
         if (fused >= 0.25 || partScore >= 0.60) {
             fused = std::max(fused, 0.25 * fused + 0.75 * partScore);
@@ -614,12 +627,193 @@ double NccDetector::rescoreCandidate(const Image& frame,
     return fused;
 }
 
-// 仅对底层细尺度少量候选框做去均值 HOG 非抬分压制与排序，杜绝背景假阳性抬分
-void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candidates,
+// 计算 BGR 区域内 8x8 归一化 RG 色度直方图（过滤暗区像素防黑色衣物/阴影色度噪声）
+bool NccDetector::computeRgHist(const unsigned char* bgr, int imgW, int imgH, int stride,
+                                const Rect& rect, std::array<float, 64>& hist) {
+    hist.fill(0.0f);
+    if (!bgr || imgW <= 0 || imgH <= 0 || stride < imgW * 3) return false;
+    Rect box = tt::detect::clampRect(rect, imgW, imgH);
+    if (box.w <= 0 || box.h <= 0) return false;
+
+    int validCount = 0;
+    const int total = box.w * box.h;
+    for (int y = box.y; y < box.y + box.h; ++y) {
+        const unsigned char* row = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = box.x; x < box.x + box.w; ++x) {
+            const unsigned char* px = row + static_cast<size_t>(x) * 3u;
+            const int sum = static_cast<int>(px[0]) + static_cast<int>(px[1]) + static_cast<int>(px[2]);
+            if (sum < 36) continue;
+            const float invDenom = 1.0f / static_cast<float>(sum + 1);
+            const int br = std::clamp(static_cast<int>(static_cast<float>(px[2]) * invDenom * 8.0f), 0, 7);
+            const int bg = std::clamp(static_cast<int>(static_cast<float>(px[1]) * invDenom * 8.0f), 0, 7);
+            hist[static_cast<size_t>(br * 8 + bg)] += 1.0f;
+            ++validCount;
+        }
+    }
+    if (static_cast<float>(validCount) < 0.15f * static_cast<float>(total)) {
+        hist.fill(0.0f);
+        return false;
+    }
+    const float invValid = 1.0f / static_cast<float>(validCount);
+    for (float& v : hist) v *= invValid;
+    return true;
+}
+
+// 计算两个归一化 64-bin 直方图的 Bhattacharyya 系数（[0, 1]）
+float NccDetector::bhattacharyyaCoeff(const std::array<float, 64>& a, const std::array<float, 64>& b) {
+    double sum = 0.0;
+    for (size_t i = 0; i < 64u; ++i) {
+        sum += std::sqrt(static_cast<double>(a[i]) * static_cast<double>(b[i]));
+    }
+    return static_cast<float>(std::clamp(sum, 0.0, 1.0));
+}
+
+// 登记目标 3 通道 BGR 色度模板（高瘦目标自动上下二分块统计）
+void NccDetector::setColorTemplate(const unsigned char* bgr, int width, int height, int stride) {
+    hasColorTempl_ = false;
+    colorTemplSplit_ = false;
+    colorTemplTopValid_ = false;
+    colorTemplBotValid_ = false;
+    colorTemplHistTop_.fill(0.0f);
+    colorTemplHistBot_.fill(0.0f);
+    if (!bgr || width <= 0 || height <= 0) return;
+
+    const int rowStride = (stride > 0) ? stride : (width * 3);
+    if (rowStride < width * 3) return;
+
+    colorTemplSplit_ = (static_cast<float>(height) >= 1.5f * static_cast<float>(width) && height >= 2);
+    if (colorTemplSplit_) {
+        const int mid = height / 2;
+        colorTemplTopValid_ = computeRgHist(bgr, width, height, rowStride, { 0, 0, width, mid }, colorTemplHistTop_);
+        colorTemplBotValid_ = computeRgHist(bgr, width, height, rowStride, { 0, mid, width, height - mid }, colorTemplHistBot_);
+    } else {
+        colorTemplTopValid_ = computeRgHist(bgr, width, height, rowStride, { 0, 0, width, height }, colorTemplHistTop_);
+    }
+    hasColorTempl_ = true;
+}
+
+// 设置当前帧 3 通道 BGR 缓冲指针（零拷贝视图，仅当尺寸与 detect() 输入匹配时生效）
+void NccDetector::setColorFrame(const unsigned char* bgr, int width, int height, int stride) {
+    if (!bgr || width <= 0 || height <= 0) {
+        clearColorFrame();
+        return;
+    }
+    const int rowStride = (stride > 0) ? stride : (width * 3);
+    if (rowStride < width * 3) {
+        clearColorFrame();
+        return;
+    }
+    colorFramePtr_ = bgr;
+    colorFrameW_ = width;
+    colorFrameH_ = height;
+    colorFrameStride_ = rowStride;
+}
+
+void NccDetector::clearColorFrame() {
+    colorFramePtr_ = nullptr;
+    colorFrameW_ = 0;
+    colorFrameH_ = 0;
+    colorFrameStride_ = 0;
+}
+
+// 计算候选框与目标色度模板的相似度；未启用色度侧信道时返回 -1.0f
+float NccDetector::computeColorSimilarity(const Rect& frameBox, int frameW, int frameH) const {
+    if (!hasColorTempl_ || !colorFramePtr_ ||
+        colorFrameW_ != frameW || colorFrameH_ != frameH || colorFrameStride_ < frameW * 3) {
+        return -1.0f;
+    }
+    Rect box = tt::detect::clampRect(frameBox, frameW, frameH);
+    if (box.w <= 0 || box.h <= 0) return 0.5f;
+
+    if (colorTemplSplit_ && box.h >= 2) {
+        const int mid = box.h / 2;
+        std::array<float, 64> hTop{}, hBot{};
+        bool topOk = computeRgHist(colorFramePtr_, colorFrameW_, colorFrameH_, colorFrameStride_,
+                                   { box.x, box.y, box.w, mid }, hTop);
+        bool botOk = computeRgHist(colorFramePtr_, colorFrameW_, colorFrameH_, colorFrameStride_,
+                                   { box.x, box.y + mid, box.w, box.h - mid }, hBot);
+        float sTop = (colorTemplTopValid_ && topOk) ? bhattacharyyaCoeff(colorTemplHistTop_, hTop) : 0.5f;
+        float sBot = (colorTemplBotValid_ && botOk) ? bhattacharyyaCoeff(colorTemplHistBot_, hBot) : 0.5f;
+        return 0.5f * (sTop + sBot);
+    }
+
+    std::array<float, 64> hAll{};
+    bool ok = computeRgHist(colorFramePtr_, colorFrameW_, colorFrameH_, colorFrameStride_, box, hAll);
+    return (colorTemplTopValid_ && ok) ? bhattacharyyaCoeff(colorTemplHistTop_, hAll) : 0.5f;
+}
+
+// 垂直自相似性检测：识别上下无限延展的柱子/门框，并带纯色背景防误杀护栏
+bool NccDetector::isVerticalPillarLike(const Image& frame, const Rect& rect) {
+    if (frame.width <= 0 || frame.height <= 0 ||
+        frame.data.size() < static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height)) {
+        return false;
+    }
+    if (rect.w < 8 || rect.h < 16 || static_cast<float>(rect.h) < 1.5f * static_cast<float>(rect.w)) {
+        return false;
+    }
+    if (rect.x < 0 || rect.y < 0 || rect.x + rect.w > frame.width || rect.y + rect.h > frame.height) {
+        return false;
+    }
+
+    const int stripH = std::max(4, rect.h / 4);
+    auto stripCorr = [&](int yIn, int yExt) -> float {
+        std::vector<float> pIn(static_cast<size_t>(rect.w), 0.0f);
+        std::vector<float> pExt(static_cast<size_t>(rect.w), 0.0f);
+        const float invH = 1.0f / static_cast<float>(stripH);
+        for (int dy = 0; dy < stripH; ++dy) {
+            const unsigned char* rIn = &frame.data[static_cast<size_t>(yIn + dy) * static_cast<size_t>(frame.width) + rect.x];
+            const unsigned char* rExt = &frame.data[static_cast<size_t>(yExt + dy) * static_cast<size_t>(frame.width) + rect.x];
+            for (int dx = 0; dx < rect.w; ++dx) {
+                pIn[static_cast<size_t>(dx)] += static_cast<float>(rIn[dx]);
+                pExt[static_cast<size_t>(dx)] += static_cast<float>(rExt[dx]);
+            }
+        }
+        float mIn = 0.0f, mExt = 0.0f;
+        for (int dx = 0; dx < rect.w; ++dx) {
+            pIn[static_cast<size_t>(dx)] *= invH;
+            pExt[static_cast<size_t>(dx)] *= invH;
+            mIn += pIn[static_cast<size_t>(dx)];
+            mExt += pExt[static_cast<size_t>(dx)];
+        }
+        mIn /= static_cast<float>(rect.w);
+        mExt /= static_cast<float>(rect.w);
+
+        double vIn = 0.0, vExt = 0.0, cov = 0.0;
+        for (int dx = 0; dx < rect.w; ++dx) {
+            double di = static_cast<double>(pIn[static_cast<size_t>(dx)] - mIn);
+            double de = static_cast<double>(pExt[static_cast<size_t>(dx)] - mExt);
+            vIn += di * di;
+            vExt += de * de;
+            cov += di * de;
+        }
+        const float stdIn = static_cast<float>(std::sqrt(vIn / static_cast<double>(rect.w)));
+        const float stdExt = static_cast<float>(std::sqrt(vExt / static_cast<double>(rect.w)));
+        // 纯色/低纹理背景护栏：避免把纯色背景或头顶空白误判成柱子
+        if (stdIn < 6.0f || stdExt < std::max(8.0f, 0.45f * stdIn)) {
+            return 0.0f;
+        }
+        const double denom = std::sqrt(vIn * vExt);
+        return (denom > 1e-9) ? static_cast<float>(std::clamp(cov / denom, -1.0, 1.0)) : 0.0f;
+    };
+
+    const bool topInBounds = (rect.y - stripH >= 0);
+    const bool botInBounds = (rect.y + rect.h + stripH <= frame.height);
+    const float corrTop = topInBounds ? stripCorr(rect.y, rect.y - stripH) : 0.0f;
+    const float corrBot = botInBounds ? stripCorr(rect.y + rect.h - stripH, rect.y + rect.h) : 0.0f;
+    if (topInBounds && botInBounds) return std::min(corrTop, corrBot) > 0.85f;
+    if (topInBounds) return corrTop > 0.90f;
+    if (botInBounds) return corrBot > 0.90f;
+    return false;
+}
+
+// 仅对底层细尺度少量候选框做去均值 HOG 压制、全图梯度底线、柱体惩罚与有界色度软重排
+void NccDetector::rerankWithHog(const Image& baseImg, const Rect& region,
+                                int frameW, int frameH, bool isFullScan,
+                                std::vector<BBox>& candidates,
                                 std::vector<BBox>* diagAllRanked) const {
     if (candidates.empty() || (rawHog_.empty() && prototypes_.empty())) return;
 
-    // 先按当前得分降序保留前 12 个候选，控制每帧 HOG 耗时不影响 T5a/T5b 达标
+    // 先按当前得分降序保留前 12 个候选，控制每帧精排耗时不影响 T5a/T5b 达标
     std::sort(candidates.begin(), candidates.end(),
         [](const BBox& a, const BBox& b) { return a.score > b.score; });
     if (candidates.size() > 12u) {
@@ -633,12 +827,12 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
     if (diagAllRanked) diagAll.reserve(candidates.size());
     for (auto b : candidates) {
         double sHog = 0.0;
+        double score = b.score;
         Image patch = tt::detect::cropImage(baseImg, b.rect);
         std::vector<float> candHog = tt::detect::computeHogDescriptor(patch, hogW_, hogH_);
         if (!candHog.empty()) {
             // 与多视角原型库（最多 5 个原型）及当前模板取最高去均值 HOG 相关
             sHog = bestPrototypeHogSim(candHog);
-            double score = b.score;
             // 低 HOG 相关性（< 0.20）按比例压分，>= 0.20 保持原分不抬高
             if (sHog < 0.20) {
                 double factor = (sHog <= 0.0) ? 0.45 : std::clamp(0.45 + 0.55 * (sHog / 0.20), 0.45, 1.0);
@@ -648,8 +842,29 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
             if (std::min(b.rect.w, b.rect.h) < 20 && sHog < 0.30) {
                 score *= 0.88;
             }
-            b.score = std::clamp(score, -1.0, 1.0);
         }
+        if (isFullScan && patch.width > 0 && patch.height > 0) {
+            // 1. 梯度底线门控：无结构纯白/平滑块 gradNcc < 0.15 时压分至 [0.65, 1.0]
+            if (rawGradValid_) {
+                Image resized = (patch.width == rawTempl_.width && patch.height == rawTempl_.height)
+                    ? patch : tt::resizeBilinear(patch, rawTempl_.width, rawTempl_.height);
+                double gradNcc = znccPatch(tt::detect::computeGradMag(resized), rawGrad_);
+                if (gradNcc < 0.15) {
+                    score *= std::clamp(0.65 + 0.35 * (gradNcc / 0.15), 0.65, 1.0);
+                }
+            }
+            // 2. 垂直自相似性惩罚：抑制上下延展的墙柱/门框假阳性
+            if (isVerticalPillarLike(baseImg, b.rect)) {
+                score *= 0.72;
+            }
+            // 3. Staple 严格有界色度软重排（仅 BGR 侧信道有效时生效，乘子锁死 [0.90, 1.08]）
+            const Rect fullBox{ b.rect.x + region.x, b.rect.y + region.y, b.rect.w, b.rect.h };
+            const float chromaSim = computeColorSimilarity(fullBox, frameW, frameH);
+            if (chromaSim >= 0.0f) {
+                score = std::min(0.99, score * (0.90 + 0.18 * static_cast<double>(chromaSim)));
+            }
+        }
+        b.score = std::clamp(score, -1.0, 1.0);
         RankedBox rb{ b, b.score + 0.01 * sHog };
         if (diagAllRanked) diagAll.push_back(rb);
         if (b.score >= cfg_.scoreThreshold) {
@@ -672,10 +887,11 @@ void NccDetector::rerankWithHog(const Image& baseImg, std::vector<BBox>& candida
 
 // 仅在 diagEnabled_==true 的全图 LOST 路径记录 Top-5 候选真实分项，不影响实际检测返回值
 void NccDetector::recordFullScanDiag(const Image& baseImg, const Rect& region,
+                                     int frameW, int frameH,
                                      const std::vector<BBox>& diagRanked,
                                      const std::vector<Candidate>& coarseCands) const {
     std::vector<BBox> pool = diagRanked;
-    // 补充未进入 fine 的其余粗候选做同样 HOG 压分，便于诊断低分/次峰分布
+    // 补充未进入 fine 的其余粗候选做同样精排，便于诊断低分/次峰分布
     std::vector<BBox> extraPool;
     for (const auto& c : coarseCands) {
         bool dup = false;
@@ -686,14 +902,13 @@ void NccDetector::recordFullScanDiag(const Image& baseImg, const Rect& region,
     }
     if (!extraPool.empty()) {
         std::vector<BBox> extraRanked;
-        rerankWithHog(baseImg, extraPool, &extraRanked);
+        rerankWithHog(baseImg, region, frameW, frameH, true, extraPool, &extraRanked);
         pool.insert(pool.end(), extraRanked.begin(), extraRanked.end());
     }
 
     std::vector<BBox> dedup = tt::detect::nms(std::move(pool), cfg_.nmsIoU);
     if (dedup.size() > 5u) dedup.resize(5u);
 
-    Image rawGrad = tt::detect::computeGradMag(rawTempl_);
     lastFullScanDiag_.clear();
     lastFullScanDiag_.reserve(dedup.size());
     for (const auto& b : dedup) {
@@ -706,9 +921,10 @@ void NccDetector::recordFullScanDiag(const Image& baseImg, const Rect& region,
         DiagCand dc;
         dc.box = BBox{ { b.rect.x + region.x, b.rect.y + region.y, b.rect.w, b.rect.h }, b.score };
         dc.grayNcc = static_cast<float>(znccPatch(resized, rawTempl_));
-        dc.gradNcc = static_cast<float>(znccPatch(tt::detect::computeGradMag(resized), rawGrad));
+        dc.gradNcc = static_cast<float>(znccPatch(tt::detect::computeGradMag(resized), rawGrad_));
         dc.hogSim = static_cast<float>(bestPrototypeHogSim(candHog));
         dc.gyRatio = computeGyRatio(tight);
+        dc.chromaSim = computeColorSimilarity(dc.box.rect, frameW, frameH);
         dc.finalScore = static_cast<float>(b.score);
         lastFullScanDiag_.push_back(dc);
     }
@@ -742,7 +958,7 @@ std::vector<NccDetector::Candidate> NccDetector::filterCoarseCandidates(
 
 // 顶层纯灰度粗扫：大搜索区启用步长 2 提速，保证全图重检耗时 < 50ms
 std::vector<NccDetector::Candidate> NccDetector::coarseScanTop(
-    const Image& topImg, double coarseThr, bool largeRoi) const {
+    const Image& topImg, double coarseThr, bool largeRoi, bool isFullFrame) const {
     integral_.build(topImg);
     if (integral_.empty()) return {};
 
@@ -750,9 +966,17 @@ std::vector<NccDetector::Candidate> NccDetector::coarseScanTop(
     const Rect topRegion{ 0, 0, topImg.width, topImg.height };
     std::vector<Candidate> cands;
     for (size_t i = 0; i < coarseScales_.size(); ++i) {
+        // 大模板低尺度（0.35/0.42）仅在全图搜索启用，避免局部搜索增加开销
+        if (!isFullFrame && coarseScales_[i].scale < cfg_.minScale - 1e-9) continue;
         if (static_cast<size_t>(top) >= coarseScales_[i].levels.size()) continue;
         const PreparedTemplate& pt = coarseScales_[i].levels[top];
-        int stride = (largeRoi && pt.width >= 12 && pt.height >= 12) ? 2 : 1;
+        const bool isExtraLow = (coarseScales_[i].scale < cfg_.minScale - 1e-9);
+        int stride = 1;
+        if (largeRoi && isExtraLow && static_cast<int64_t>(topImg.width) * topImg.height >= 30000) {
+            stride = 3;
+        } else if (largeRoi && pt.width >= 12 && pt.height >= 12) {
+            stride = 2;
+        }
         std::vector<BBox> hits = matchSingleScale(topImg, integral_, pt, topRegion, coarseThr, stride);
         for (const auto& h : hits) {
             cands.push_back(Candidate{ h, i, false, false });
@@ -763,7 +987,7 @@ std::vector<NccDetector::Candidate> NccDetector::coarseScanTop(
 
 // 顶层梯度幅值兜底粗扫：仅在灰度粗扫失利或局部低分时触发，应对反色/强变色目标
 std::vector<NccDetector::Candidate> NccDetector::coarseScanTopGrad(
-    const Image& topImg, bool largeRoi) const {
+    const Image& topImg, bool largeRoi, bool isFullFrame) const {
     Image topGradImg = tt::detect::computeGradMag(topImg);
     gradIntegral_.build(topGradImg);
     if (gradIntegral_.empty()) return {};
@@ -774,11 +998,16 @@ std::vector<NccDetector::Candidate> NccDetector::coarseScanTopGrad(
     std::vector<Candidate> cands;
 
     for (size_t i = 0; i < coarseScales_.size(); ++i) {
+        if (!isFullFrame && coarseScales_[i].scale < cfg_.minScale - 1e-9) continue;
         const PreparedTemplate& gpt = coarseScales_[i].topGrad;
         if (gpt.devSq <= 1e-9 || static_cast<size_t>(top) >= coarseScales_[i].levels.size()) continue;
         const PreparedTemplate& origPt = coarseScales_[i].levels[top];
         int inset = (origPt.width - gpt.width) / 2;
-        int stride = (largeRoi && gpt.width >= 12 && gpt.height >= 12) ? 2 : 1;
+        const bool isExtraLow = (coarseScales_[i].scale < cfg_.minScale - 1e-9);
+        const bool stride2 = largeRoi &&
+            ((gpt.width >= 12 && gpt.height >= 12) ||
+             (isExtraLow && static_cast<int64_t>(topImg.width) * topImg.height >= 30000));
+        int stride = stride2 ? 2 : 1;
         std::vector<BBox> hits = matchSingleScale(topGradImg, gradIntegral_, gpt, topRegion, gradThr, stride);
         for (auto& h : hits) {
             h.rect.x = std::clamp(h.rect.x - inset, 0, std::max(0, topImg.width - origPt.width));
@@ -936,7 +1165,11 @@ std::vector<BBox> NccDetector::refineFineScales(const Image& baseImg, const Cand
     const double halfSpan = largeRoi
         ? std::max(0.0, cfg_.coarseScaleStep)
         : std::max(0.0, cfg_.coarseScaleStep - cfg_.fineScaleStep);
-    const double sMin = std::max(cfg_.minScale, bestScale - halfSpan);
+    // 若粗扫命中 0.35/0.42 扩展低尺度，允许细尺度围绕 bestScale 向下精修（仍受 minTemplateDim 保护）
+    const double minAllowedScale = (bestScale < cfg_.minScale)
+        ? std::max(0.30, bestScale - halfSpan)
+        : cfg_.minScale;
+    const double sMin = std::max(minAllowedScale, bestScale - halfSpan);
     const double sMax = std::min(cfg_.maxScale, bestScale + halfSpan);
     const double preThr = std::min(cfg_.scoreThreshold, 0.30);
     const int pad = 6;
@@ -973,12 +1206,16 @@ std::vector<BBox> NccDetector::refineFineScales(const Image& baseImg, const Cand
         }
         if (mss.empty()) continue;
 
-        // 仅在存在候选峰时才计算模板梯度，减少无候选尺度的开销
-        if (templGrad.data.empty()) templGrad = tt::detect::computeGradMag(scaled);
+        // 极高灰度相关（>=0.96）无需重复计算模板/窗口梯度，其余候选惰性计算模板梯度并做双特征重打分
         for (auto& b : mss) {
             double sGray = bestCand.fromGrad
                 ? nccAt(baseImg, integral_, finePt, b.rect.x, b.rect.y) : b.score;
-            b.score = rescoreCandidate(baseImg, integral_, finePt, templGrad, b.rect.x, b.rect.y, sGray);
+            if (!bestCand.fromGrad && !bestCand.fromPart && sGray >= 0.96) {
+                b.score = sGray;
+            } else {
+                if (templGrad.data.empty()) templGrad = tt::detect::computeGradMag(scaled);
+                b.score = rescoreCandidate(baseImg, integral_, finePt, templGrad, b.rect.x, b.rect.y, sGray);
+            }
             if (b.score >= cfg_.scoreThreshold) {
                 finalCandidates.push_back(b);
             }
@@ -1020,7 +1257,7 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
     const double coarseThr = largeRoi
         ? std::max(0.45, std::min(cfg_.scoreThreshold, 0.50))
         : std::min(cfg_.scoreThreshold, 0.35);
-    std::vector<Candidate> curCandidates = coarseScanTop(framePyr.back(), coarseThr, largeRoi);
+    std::vector<Candidate> curCandidates = coarseScanTop(framePyr.back(), coarseThr, largeRoi, isFullFrame);
     if (!curCandidates.empty()) {
         curCandidates = refinePyramid(framePyr, std::move(curCandidates), coarseThr, largeRoi);
     }
@@ -1035,7 +1272,7 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
     // 全图大搜索区的梯度兜底较重，目标持续缺席时仅每 3 次全图扫描执行 1 次以守住全图 <= 50ms
     const bool gradGateOpen = !largeRoi || (fullGradGate_++ % 3 == 0);
     if (gradGateOpen && (curCandidates.empty() || (!largeRoi && bestScoreOf(curCandidates) < 0.65))) {
-        std::vector<Candidate> gradCands = coarseScanTopGrad(framePyr.back(), largeRoi);
+        std::vector<Candidate> gradCands = coarseScanTopGrad(framePyr.back(), largeRoi, isFullFrame);
         if (!gradCands.empty()) {
             gradCands = refinePyramid(framePyr, std::move(gradCands), coarseThr, largeRoi);
             curCandidates.insert(curCandidates.end(), gradCands.begin(), gradCands.end());
@@ -1066,10 +1303,13 @@ std::vector<BBox> NccDetector::detect(const Image& frame, const Rect& searchRegi
             ++extraAdded;
         }
     }
+    // 对细尺度高度重叠候选先做 0.70 紧 NMS，避免对同一目标重复执行 HOG/梯度/色度精排
+    finalCandidates = tt::detect::nms(std::move(finalCandidates), 0.70);
     std::vector<BBox> diagRanked;
-    rerankWithHog(framePyr[0], finalCandidates, diagEnabled_ ? &diagRanked : nullptr);
+    rerankWithHog(framePyr[0], region, frame.width, frame.height, isFullFrame,
+                  finalCandidates, diagEnabled_ ? &diagRanked : nullptr);
     if (diagEnabled_ && !dcfActive_) {
-        recordFullScanDiag(framePyr[0], region, diagRanked, curCandidates);
+        recordFullScanDiag(framePyr[0], region, frame.width, frame.height, diagRanked, curCandidates);
     }
 
     // 4. 从 roi 局部坐标还原到整帧坐标，NMS 后按分降序返回最多 Top-3 候选
@@ -1263,14 +1503,18 @@ std::vector<BBox> NccDetector::matchSingleScale(const Image& frame,
 void NccDetector::rebuildScalesFromRaw() {
     coarseScales_.clear();
     rawHog_.clear();
+    rawGrad_ = {};
+    rawGradValid_ = false;
     pyramidLevels_ = 1;
     if (rawTempl_.width <= 0 || rawTempl_.height <= 0 ||
         rawTempl_.data.size() < static_cast<size_t>(rawTempl_.width) * static_cast<size_t>(rawTempl_.height)) {
         return;
     }
-    // 同步重建当前工作模板的 HOG 描述子，保证回滚/切换快照后特征一致
+    // 同步重建当前工作模板的 HOG 与梯度幅值图，保证回滚/切换快照后特征一致
     rawHog_ = tt::detect::computeHogDescriptor(rawTempl_, hogW_, hogH_);
-    // 按最小有效缩放尺寸确定金字塔层数，确保所有有效尺度都能建满 pyramidLevels_ 层
+    rawGrad_ = tt::detect::computeGradMag(rawTempl_);
+    rawGradValid_ = (prepareTemplate(rawGrad_, 1.0).devSq > 1e-9);
+    // 按最小有效缩放尺寸确定金字塔层数，确保所有标准尺度都能建满 pyramidLevels_ 层
     int minNw = std::max(cfg_.minTemplateDim, static_cast<int>(std::round(rawTempl_.width * cfg_.minScale)));
     int minNh = std::max(cfg_.minTemplateDim, static_cast<int>(std::round(rawTempl_.height * cfg_.minScale)));
     int levels = 1;
@@ -1282,13 +1526,25 @@ void NccDetector::rebuildScalesFromRaw() {
     }
     pyramidLevels_ = levels;
 
+    std::vector<double> scales;
+    // 大模板（短边 >= 36）在全图金字塔追加 0.35 / 0.42 两个低尺度以覆盖目标远行缩小
+    if (std::min(rawTempl_.width, rawTempl_.height) >= 36) {
+        if (0.35 < cfg_.minScale - 1e-9) scales.push_back(0.35);
+        if (0.42 < cfg_.minScale - 1e-9) scales.push_back(0.42);
+    }
     for (double s = cfg_.minScale; s <= cfg_.maxScale + 1e-9; s += cfg_.coarseScaleStep) {
+        scales.push_back(s);
+    }
+
+    for (double s : scales) {
         int nw = static_cast<int>(std::round(rawTempl_.width * s));
         int nh = static_cast<int>(std::round(rawTempl_.height * s));
         if (nw < cfg_.minTemplateDim || nh < cfg_.minTemplateDim) continue;
 
+        const bool isExtraLow = (s < cfg_.minScale - 1e-9);
+        const int minPyrDim = isExtraLow ? 4 : 8;
         Image scaled = (nw == rawTempl_.width && nh == rawTempl_.height) ? rawTempl_ : tt::resizeBilinear(rawTempl_, nw, nh);
-        std::vector<Image> sPyr = tt::detect::buildPyramid(scaled, pyramidLevels_, 8);
+        std::vector<Image> sPyr = tt::detect::buildPyramid(scaled, pyramidLevels_, minPyrDim);
         if (static_cast<int>(sPyr.size()) < pyramidLevels_) continue;
         CoarseScaleEntry entry;
         entry.scale = s;

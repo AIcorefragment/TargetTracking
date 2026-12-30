@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -32,6 +33,7 @@ REQUIRED_PROBES = (
     "P4_BORDER_CLAMP",
     "P5_APCE_OCCLUSION",
     "P6_DSST_SCALE",
+    "P7_FAST_MOTION_STOP",
 )
 BENCH_SOURCES = [
     "TargetTracking/tests/bench_video.cpp",
@@ -274,7 +276,7 @@ def run_phase1_probes(repo: Path, exe_path: Path) -> tuple[bool, list[str]]:
     if not ok_run:
         return False, t_msgs
 
-    pat = re.compile(r"^\[(PASS|FAIL|WARN)\]\s+\[(P[1-6]_[A-Z0-9_]+|D5_[A-Z0-9_]+)\]\s*(.*)$")
+    pat = re.compile(r"^\[(PASS|FAIL|WARN)\]\s+\[(P[1-7]_[A-Z0-9_]+|D5_[A-Z0-9_]+)\]\s*(.*)$")
     parsed: dict[str, tuple[str, str]] = {}
     for line in out.splitlines():
         m = pat.match(line.strip())
@@ -295,7 +297,8 @@ def run_phase1_probes(repo: Path, exe_path: Path) -> tuple[bool, list[str]]:
     if rc != 0 and not failed:
         failed.append(f"exit={rc}")
     ok = len(failed) == 0
-    lines.append(f"[GUARD] RESULT={'PASS (6/6 probes)' if ok else 'FAIL (' + ', '.join(failed) + ')'}")
+    total = len(REQUIRED_PROBES)
+    lines.append(f"[GUARD] RESULT={'PASS (' + str(total) + '/' + str(total) + ' probes)' if ok else 'FAIL (' + ', '.join(failed) + ')'}")
     return ok, lines
 
 
@@ -489,8 +492,45 @@ def discover_diag_pairs(repo: Path, names: list[str]) -> tuple[list[tuple[str, s
     return pairs, warns
 
 
+def _extract_diag_metrics(out: str) -> dict[str, float | int | None]:
+    """从单组 --diag 输出提取 acc / first_lock / coast_shrink / f0_top1 / margin。"""
+    m_acc = re.search(r"Accept frames\s*\|\s*\d+\s*\(([\d.]+)%\)", out)
+    m_lock = re.search(r"\[DIAG_FRAME\]\s+f=(\d+)\s+\((?:f0\+)?FIRST_LOCK\)", out)
+    m_cs = re.search(r"Anomalies:.*?coast_shrink=(\d+)", out)
+    m_f0 = re.search(r"\[DIAG_FRAME\]\s+f=0\s+\([^)]+\)[^\n]*margin=([-\d.]+|N/A)", out)
+    m_top1 = re.search(r"\[DIAG_FRAME\]\s+f=0\s+\([^)]+\)[^\n]*\n\s+#1\s+[^\n]*final=([-\d.]+)", out)
+    margin_val = None if (not m_f0 or m_f0.group(1) == "N/A") else float(m_f0.group(1))
+    return {
+        "acc": float(m_acc.group(1)) if m_acc else None,
+        "first_lock": int(m_lock.group(1)) if m_lock else None,
+        "coast_shrink": int(m_cs.group(1)) if m_cs else None,
+        "f0_top1": float(m_top1.group(1)) if m_top1 else None,
+        "margin": margin_val,
+    }
+
+
+def _fmt_diff_val(val: float | int | None, fmt: str) -> str:
+    """格式化 [DIAG_DIFF] 单项数值，缺失值统一显示 N/A。"""
+    if val is None:
+        return "N/A"
+    return format(val, fmt)
+
+
+def _format_diag_diff(tag: str, prev: dict[str, float | int | None],
+                      cur: dict[str, float | int | None]) -> str:
+    """生成单素材程序化 [DIAG_DIFF] 对比行。"""
+    return (
+        f"[DIAG_DIFF] {tag}: "
+        f"acc={_fmt_diff_val(prev.get('acc'), '.2f')}%->{_fmt_diff_val(cur.get('acc'), '.2f')}% "
+        f"first_lock={_fmt_diff_val(prev.get('first_lock'), 'd')}->{_fmt_diff_val(cur.get('first_lock'), 'd')} "
+        f"coast_shrink={_fmt_diff_val(prev.get('coast_shrink'), 'd')}->{_fmt_diff_val(cur.get('coast_shrink'), 'd')} "
+        f"f0_top1={_fmt_diff_val(prev.get('f0_top1'), '.3f')}->{_fmt_diff_val(cur.get('f0_top1'), '.3f')} "
+        f"margin={_fmt_diff_val(prev.get('margin'), '.3f')}->{_fmt_diff_val(cur.get('margin'), '.3f')}"
+    )
+
+
 def run_diag_mode(repo: Path, names: list[str]) -> int:
-    """运行 --diag 体检：自动编译 bench_video 并打印几何、Top-5 分项与轨迹异常摘要。"""
+    """运行 --diag 体检：打印几何、Top-5 分项、轨迹摘要及程序化 [DIAG_DIFF]。"""
     ok, msgs, exe = ensure_bench_exe(repo, force_rebuild=False)
     if not ok:
         for ln in msgs:
@@ -502,10 +542,23 @@ def run_diag_mode(repo: Path, names: list[str]) -> int:
     if not pairs:
         return 2
 
+    diag_root = repo / "TargetTracking" / "out" / "diag"
+    json_path = diag_root / "last_diag.json"
+    prev_diag: dict[str, dict[str, float | int | None]] = {}
+    if json_path.is_file():
+        try:
+            loaded = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_diag = loaded
+        except (OSError, ValueError):
+            prev_diag = {}
+
     env = os.environ.copy()
     env["PATH"] = f"{OPENCV_BIN};{env.get('PATH', '')}"
     diag_dir = r"TargetTracking\out\diag"
     had_err = bool(errs)
+    cur_diag: dict[str, dict[str, float | int | None]] = {}
+    diff_lines: list[str] = []
     for label, rel_vid, rel_tmpl, tag in pairs:
         print(f"=== [DIAG] {rel_vid} + {rel_tmpl} (tag={tag}) ===")
         cmd = [str(exe), "--ds", "0", "--diag", "--diag-dir", diag_dir,
@@ -527,6 +580,19 @@ def run_diag_mode(repo: Path, names: list[str]) -> int:
         _, b_lines = _parse_bench_output(tag, out, check_gates=False)
         for ln in b_lines:
             print(ln)
+        metrics = _extract_diag_metrics(out)
+        cur_diag[tag] = metrics
+        if tag in prev_diag and isinstance(prev_diag[tag], dict):
+            diff_lines.append(_format_diag_diff(tag, prev_diag[tag], metrics))
+
+    if diff_lines:
+        print("=== [DIAG_DIFF] vs last_diag.json ===")
+        for ln in diff_lines:
+            print(ln)
+    if cur_diag:
+        diag_root.mkdir(parents=True, exist_ok=True)
+        merged = {**prev_diag, **cur_diag}
+        json_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 1 if had_err else 0
 
 
@@ -672,7 +738,8 @@ def run_phase2(repo: Path) -> int:
     dcf_ok, dcf_lines = run_phase1_probes(repo, dcf_exe)
     if dcf_ok:
         d5 = next((ln for ln in dcf_lines if "[D5_REAL_VIDEO_720P]" in ln), "")
-        print(f"[PASS] [TEST_DCF] P1~P6=6/6 {d5.split('] ')[-1] if d5 else ''}".strip())
+        n_p = len(REQUIRED_PROBES)
+        print(f"[PASS] [TEST_DCF] P1~P{n_p}={n_p}/{n_p} {d5.split('] ')[-1] if d5 else ''}".strip())
     else:
         overall_ok = False
         for ln in dcf_lines:

@@ -47,6 +47,7 @@ private:
     DcfConfig cfg_;
     bool initialized_ = false;
     float cx_ = 0.0f, cy_ = 0.0f, w_ = 0.0f, h_ = 0.0f;
+    float vx_ = 0.0f, vy_ = 0.0f;
     float lastPeak_ = 0.0f, lastApce_ = 0.0f;
     bool lastUpdated_ = false;
 
@@ -83,7 +84,11 @@ private:
                       int outW, int outH, std::vector<float>& out) const;
     void extractFeatures18(const Image& frame, float cx, float cy, float roiW, float roiH);
     void buildHannAndTarget();
-    void detectTranslation(const Image& frame, float& outDx, float& outDy, float& outPeak, float& outApce);
+    bool passesLmcf(float peak, float apce) const;
+    void evalTranslationAt(const Image& frame, float evalCx, float evalCy, float roiW, float roiH,
+                           float& outDx, float& outDy, float& outPeak, float& outApce);
+    void detectTranslation(const Image& frame, float& outEvalCx, float& outEvalCy,
+                           float& outDx, float& outDy, float& outPeak, float& outApce);
     void updateTranslationModel(const Image& frame, bool firstFrame);
 
     void initScaleFilter(const Image& frame);

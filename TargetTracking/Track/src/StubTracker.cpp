@@ -155,9 +155,9 @@ void StubTracker::predictKalman()
 			kf_p_[i][j] = value;
 		}
 	}
-	//加过程噪声Q
-	const double qPos = 0.1;//后期根据实际情况调，qpos越大，更相信检测结果，响应更快但更抖；越小，更相信模型，更平滑但可能跟不上目标
-	const double qVel = 0.5;//后期根据实际情况调，qvel越大，允许速度变化更大，能跟上加速转向，但更容易受噪声影响；越小，速度更稳定，更平滑，但目标突然加速时会滞后
+	// [Lead fix] 提高过程噪声 Q（qPos=1.0, qVel=4.0），增强快速运动与转向响应
+	const double qPos = 1.0;
+	const double qVel = 4.0;
 
 	for (int i = 0;i < 8;i++)
 	{
@@ -280,7 +280,8 @@ bool StubTracker::invert4x4(const double input[4][4], double output[4][4])
 	return true;
 }
 
-void StubTracker:: updateKalman(const tt::Rect& rect)//用观测来修正预测
+// [Lead fix] 按观测置信分自适应调整观测噪声 rVal：>=0.75 取 2.0，>=0.55 取 8.0，否则 25.0
+void StubTracker::updateKalman(const tt::Rect& rect, double score)
 {
 	if (!kf_initialized_)
 	{
@@ -300,7 +301,7 @@ void StubTracker:: updateKalman(const tt::Rect& rect)//用观测来修正预测
 		y[i] = z[i] - kf_x_[i];
 	}
 
-	const double rVal = 25;//测量噪声，这里先用了标准差约五像素的测量噪声，后续可以根据实际情况调整
+	const double rVal = (score >= 0.75) ? 2.0 : ((score >= 0.55) ? 8.0 : 25.0);
 
 	double S[4][4]{};//新息协方差矩阵，衡量观测和预测之间的偏移的不确定性，取的是kf_p_的左上角4*4
 
@@ -415,12 +416,21 @@ void StubTracker::applyKalmanToLastRect()
 		if (h < 16) h = 16;
 	}
 
+	// [Lead fix] 贴边时先确保宽高不超画面且不低于下限，再通过平移夹紧 (x, y) 避免裁缩宽高
+	if (width_ > 0 && w > width_) w = width_;
+	if (height_ > 0 && h > height_) h = height_;
+
 	//w，h可能因为Kalman噪声变成0或负数，所以设置其为1
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 
-	last_.rect.x = (int)(kf_x_[0] - w / 2.0);
-	last_.rect.y = (int)(kf_x_[1] - h / 2.0);
+	int rx = static_cast<int>(std::lround(kf_x_[0] - w * 0.5));
+	int ry = static_cast<int>(std::lround(kf_x_[1] - h * 0.5));
+	if (width_ > 0) rx = std::clamp(rx, 0, std::max(0, width_ - w));
+	if (height_ > 0) ry = std::clamp(ry, 0, std::max(0, height_ - h));
+
+	last_.rect.x = rx;
+	last_.rect.y = ry;
 	last_.rect.w = w;
 	last_.rect.h = h;
 }
@@ -540,20 +550,33 @@ const tt::BBox* StubTracker::selectBestCandidate(const std::vector<tt::BBox>& ca
 	return best;
 }
 
-// [Lead fix] 判断两帧候选框是否空间连贯：中心距不超过最大边长，或 IoU >= 0.20
+// [Lead fix] 判断两帧候选框是否空间与尺度连贯：面积比在 [0.65, 1.55]，且中心距 <= max(1.5*maxSide, 48) 或 IoU >= 0.20
 bool StubTracker::isSpatiallyConsistent(const tt::Rect& a, const tt::Rect& b)
 {
 	if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0)
 	{
 		return false;
 	}
+	const double areaA = static_cast<double>(a.w) * static_cast<double>(a.h);
+	const double areaB = static_cast<double>(b.w) * static_cast<double>(b.h);
+	if (areaA <= 0.0 || areaB <= 0.0)
+	{
+		return false;
+	}
+	const double areaRatio = areaB / areaA;
+	if (areaRatio < 0.65 || areaRatio > 1.55)
+	{
+		return false;
+	}
+
 	const double acx = a.x + a.w * 0.5;
 	const double acy = a.y + a.h * 0.5;
 	const double bcx = b.x + b.w * 0.5;
 	const double bcy = b.y + b.h * 0.5;
 	const double dist = std::hypot(acx - bcx, acy - bcy);
 	const double maxSide = static_cast<double>(std::max(std::max(a.w, a.h), std::max(b.w, b.h)));
-	if (dist <= maxSide)
+	const double maxDist = std::max(1.5 * maxSide, 48.0);
+	if (dist <= maxDist)
 	{
 		return true;
 	}
@@ -565,7 +588,7 @@ bool StubTracker::isSpatiallyConsistent(const tt::Rect& a, const tt::Rect& b)
 	const int iw = std::max(0, ix2 - ix1);
 	const int ih = std::max(0, iy2 - iy1);
 	const double inter = static_cast<double>(iw) * static_cast<double>(ih);
-	const double uni = static_cast<double>(a.w) * a.h + static_cast<double>(b.w) * b.h - inter;
+	const double uni = areaA + areaB - inter;
 	return (uni > 0.0) && (inter / uni >= 0.20);
 }
 
@@ -638,8 +661,8 @@ void StubTracker::handleReacquire(const std::vector<tt::BBox>& candidates)
 	++lostStreak_;
 }
 
-// [Lead fix] 已跟踪/滑行态双阈值转移，切入 COAST 时冻结宽高
-void StubTracker::updateTrackedState(const tt::Rect& bestRect)
+// [Lead fix] 已跟踪/滑行态双阈值转移，向 updateKalman 传入 rawScore 并在切入 COAST 时冻结宽高
+void StubTracker::updateTrackedState(const tt::Rect& bestRect, double rawScore)
 {
 	if (smoothed_score_ >= highThreshold_)
 	{
@@ -651,7 +674,7 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect)
 			enterCoast();
 			return;
 		}
-		updateKalman(bestRect);
+		updateKalman(bestRect, rawScore);
 		applyKalmanToLastRect();
 		recordTrackedBox();
 		last_.state = 1;
@@ -666,7 +689,7 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect)
 		high_run_ = 0;
 		if (last_.state == 1 && mid_run_ < 3)
 		{
-			updateKalman(bestRect);
+			updateKalman(bestRect, rawScore);
 			applyKalmanToLastRect();
 			recordTrackedBox();
 			last_.state = 1;
@@ -686,8 +709,13 @@ void StubTracker::updateTrackedState(const tt::Rect& bestRect)
 void StubTracker::update(const vector<BBox>& candidates){
 	if (kf_initialized_)
 	{
-		// [Lead fix] COAST 态预测前冻结宽高速度与尺寸，只外推目标中心
-		if (last_.state == 2) freezeCoastSize();
+		// [Lead fix] COAST 态每帧衰减平移速度 0.85 并冻结宽高速度与尺寸，防止飘框与缩框
+		if (last_.state == 2)
+		{
+			kf_x_[4] *= 0.85;
+			kf_x_[5] *= 0.85;
+			freezeCoastSize();
+		}
 		predictKalman();
 		applyKalmanToLastRect();
 	}
@@ -730,7 +758,8 @@ void StubTracker::update(const vector<BBox>& candidates){
 	//对分数做EMA平滑
 	smoothed_score_ = has_smoothed_ ? (0.5 * rawScore + 0.5 * smoothed_score_) : rawScore;
 	has_smoothed_ = true;
-	updateTrackedState(best->rect);
+	// [Lead fix] 传入当前候选 rawScore 驱动置信度自适应卡尔曼观测噪声
+	updateTrackedState(best->rect, rawScore);
 }
 
 TrackResult StubTracker::result()const {

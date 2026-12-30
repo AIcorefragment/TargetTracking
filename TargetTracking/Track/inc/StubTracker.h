@@ -35,7 +35,8 @@ private:
 
 	void resetKalman(const tt::Rect& rect);
 	void predictKalman();
-	void updateKalman(const tt::Rect& rect);
+	// [Lead fix] 按当前候选观测分自适应调整卡尔曼观测噪声 rVal
+	void updateKalman(const tt::Rect& rect, double score = 0.5);
 	void applyKalmanToLastRect();
 
 	// [Lead fix] 状态重置、COAST 尺寸冻结、联合代价关联、重捕空间一致性与已跟踪态转移辅助函数
@@ -48,7 +49,8 @@ private:
 	static bool isSpatiallyConsistent(const tt::Rect& a, const tt::Rect& b);
 	void lockTarget(const tt::Rect& candRect, double rawScore);
 	void handleReacquire(const std::vector<tt::BBox>& candidates);
-	void updateTrackedState(const tt::Rect& bestRect);
+	// [Lead fix] 传入当前候选 rawScore 供自适应卡尔曼观测噪声使用
+	void updateTrackedState(const tt::Rect& bestRect, double rawScore);
 
 	bool invert4x4(const double input[4][4], double output[4][4]);
 

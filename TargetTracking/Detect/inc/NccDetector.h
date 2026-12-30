@@ -30,6 +30,7 @@ public:
         float gradNcc = 0.0f;
         float hogSim = 0.0f;
         float gyRatio = 0.0f;
+        float chromaSim = -1.0f;
         float finalScore = 0.0f;
     };
 
@@ -39,6 +40,9 @@ public:
     void setScoreThreshold(double threshold);
 
     void setTemplate(const tt::Image& templ) override;
+    void setColorTemplate(const unsigned char* bgr, int width, int height, int stride = 0);
+    void setColorFrame(const unsigned char* bgr, int width, int height, int stride = 0);
+    void clearColorFrame();
     std::vector<tt::BBox> detect(const tt::Image& frame, const tt::Rect& searchRegion) override;
     bool updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha = 0.15, double beta = 0.05, bool saveSnapshot = false);
     void resetToInitTemplate();
@@ -81,6 +85,8 @@ private:
 
     Config cfg_;
     tt::Image rawTempl_;    /* 原始参考图 */
+    tt::Image rawGrad_;
+    bool rawGradValid_ = false;
     int pyramidLevels_ = 1;
     std::vector<CoarseScaleEntry> coarseScales_;
     tt::Image initTempl_;
@@ -89,6 +95,18 @@ private:
     int hogH_ = 64;
     std::vector<float> initHog_;
     std::vector<float> rawHog_;
+
+    // 轻量 BGR 色度侧信道（仅调用方显式传入有效 3 通道 BGR 缓冲时启用）
+    bool hasColorTempl_ = false;
+    bool colorTemplSplit_ = false;
+    bool colorTemplTopValid_ = false;
+    bool colorTemplBotValid_ = false;
+    std::array<float, 64> colorTemplHistTop_{};
+    std::array<float, 64> colorTemplHistBot_{};
+    const unsigned char* colorFramePtr_ = nullptr;
+    int colorFrameW_ = 0;
+    int colorFrameH_ = 0;
+    int colorFrameStride_ = 0;
 
     // Phase 2 双引擎（DCF/DSST 局部高速跟踪 + LCT 验身 + 多视角原型库）
     tt::DcfCore dcf_;
@@ -146,10 +164,18 @@ private:
                             const PreparedTemplate& pt,
                             const tt::Image& templGrad,
                             int x, int y, double sGray) const;
-    void rerankWithHog(const tt::Image& baseImg, std::vector<tt::BBox>& candidates,
+    void rerankWithHog(const tt::Image& baseImg, const tt::Rect& region,
+                       int frameW, int frameH, bool isFullScan,
+                       std::vector<tt::BBox>& candidates,
                        std::vector<tt::BBox>* diagAllRanked = nullptr) const;
     static float computeGyRatio(const tt::Image& img);
+    static bool computeRgHist(const unsigned char* bgr, int imgW, int imgH, int stride,
+                              const tt::Rect& rect, std::array<float, 64>& hist);
+    static float bhattacharyyaCoeff(const std::array<float, 64>& a, const std::array<float, 64>& b);
+    float computeColorSimilarity(const tt::Rect& frameBox, int frameW, int frameH) const;
+    static bool isVerticalPillarLike(const tt::Image& frame, const tt::Rect& rect);
     void recordFullScanDiag(const tt::Image& baseImg, const tt::Rect& region,
+                            int frameW, int frameH,
                             const std::vector<tt::BBox>& diagRanked,
                             const std::vector<Candidate>& coarseCands) const;
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame);
@@ -164,8 +190,10 @@ private:
                                          const tt::Rect& region,
                                          double scale, double threshold) const;
     std::vector<Candidate> filterCoarseCandidates(std::vector<Candidate> cands, double iouThr) const;
-    std::vector<Candidate> coarseScanTop(const tt::Image& topImg, double coarseThr, bool largeRoi) const;
-    std::vector<Candidate> coarseScanTopGrad(const tt::Image& topImg, bool largeRoi) const;
+    std::vector<Candidate> coarseScanTop(const tt::Image& topImg, double coarseThr,
+                                         bool largeRoi, bool isFullFrame) const;
+    std::vector<Candidate> coarseScanTopGrad(const tt::Image& topImg,
+                                             bool largeRoi, bool isFullFrame) const;
     std::vector<Candidate> searchPartFallback(const std::vector<tt::Image>& framePyr) const;
     std::vector<Candidate> refinePyramid(const std::vector<tt::Image>& framePyr,
                                          std::vector<Candidate> curCandidates,

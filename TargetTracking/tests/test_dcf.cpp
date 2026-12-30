@@ -420,6 +420,72 @@ ProbeResult runP6DsstScale() {
     return r;
 }
 
+// 快速整图水平整数平移（边界像素 clamp 复制）
+tt::Image shiftImageRightInt(const tt::Image& src, int dx) {
+    tt::Image dst;
+    dst.width = src.width;
+    dst.height = src.height;
+    dst.data.resize(src.data.size());
+    for (int y = 0; y < src.height; ++y) {
+        const unsigned char* sRow = src.data.data() + static_cast<size_t>(y) * src.width;
+        unsigned char* dRow = dst.data.data() + static_cast<size_t>(y) * src.width;
+        for (int x = 0; x < src.width; ++x) {
+            int sx = std::clamp(x - dx, 0, src.width - 1);
+            dRow[x] = sRow[sx];
+        }
+    }
+    return dst;
+}
+
+// P7: 0.45*roiW 高速连续平移 25 帧 + 突然急停 10 帧（验证速度先验与回退）
+ProbeResult runP7FastMotionStop() {
+    auto t0 = Clock::now();
+    ProbeResult r{"P7_FAST_MOTION_STOP", true, 0.0, ""};
+    const tt::Rect initBox{120, 80, 48, 80};
+    tt::DcfConfig cfg;
+    cfg.enableScale = false;
+    const float roiW = static_cast<float>(initBox.w) +
+                       cfg.padding * std::sqrt(static_cast<float>(initBox.w * initBox.h));
+    const float fastStep = 0.45f * roiW;
+    const int kW = 2240, kH = 240;
+
+    tt::Image base = makeRichTexture(kW, kH, 707u);
+    stampTargetPattern(base, initBox);
+    tt::DcfCore dcf(cfg);
+    bool ok = dcf.init(base, initBox);
+    const tt::DcfOutput s0 = dcf.state();
+
+    // 3 帧平滑加速建立速度先验 + 25 帧 0.45*roiW 高速平移 + 10 帧突然急停
+    std::vector<float> steps = {0.22f * roiW, 0.32f * roiW, 0.40f * roiW};
+    steps.insert(steps.end(), 25, fastStep);
+    steps.insert(steps.end(), 10, 0.0f);
+
+    float totalDx = 0.0f, maxFastErr = 0.0f, maxStopErr = 0.0f;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        totalDx += steps[i];
+        int shiftPx = static_cast<int>(std::lround(totalDx));
+        tt::DcfOutput out = dcf.update(shiftImageRightInt(base, shiftPx));
+        if (!out.valid || !isOutputFinite(out)) { ok = false; break; }
+        float err = std::hypot(out.cx - (s0.cx + static_cast<float>(shiftPx)), out.cy - s0.cy);
+        if (i >= 3 && i < 28) maxFastErr = std::max(maxFastErr, err);
+        else if (i >= 28) maxStopErr = std::max(maxStopErr, err);
+    }
+
+    r.ms = elapsedMs(t0, Clock::now());
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2) << "ms=" << r.ms
+        << " step=" << fastStep << "px fast_max_err=" << maxFastErr
+        << " stop_max_err=" << maxStopErr;
+    if (!ok || !(maxFastErr <= 3.0f) || !(maxStopErr <= 3.0f)) {
+        r.pass = false;
+        oss << " root_cause=" << (!ok ? "velocity_prior_nan_or_invalid"
+                                      : (maxFastErr > 3.0f ? "velocity_prior_lost_fast_motion"
+                                                           : "sudden_stop_fallback_diverged"));
+    }
+    r.detail = oss.str();
+    return r;
+}
+
 // 将 cv::Mat 灰度图转为 tt::Image 并降采样 2x
 tt::Image matToDs2Gray(const cv::Mat& bgr) {
     cv::Mat gray;
@@ -514,6 +580,7 @@ int main() {
         runP4BorderClamp(),
         runP5ApceOcclusion(),
         runP6DsstScale(),
+        runP7FastMotionStop(),
     };
     bool allCorePass = true;
     for (const auto& p : probes) {
