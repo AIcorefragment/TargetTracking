@@ -578,6 +578,226 @@ bool testPyramid() {
     return pass;
 }
 
+// C++20 概念：检测 NccDetector 是否已提供 resetToInitTemplate() 回滚接口
+template <typename T>
+concept HasResetToInitTemplate = requires(T& det) {
+    det.resetToInitTemplate();
+};
+
+template <typename Detector>
+bool tryResetToInitTemplate(Detector& det) {
+    // 若并行分支已实现回滚接口则立即调用，否则保持安全编译
+    if constexpr (HasResetToInitTemplate<Detector>) {
+        det.resetToInitTemplate();
+        return true;
+    } else {
+        return false;
+    }
+}
+
+// 构造 28x18 横向小车模板（含车窗、轮毂与非周期车身纹理）
+Image makeSmallVehicleTemplate() {
+    constexpr int kW = 28;
+    constexpr int kH = 18;
+    Image car = makeSolidImage(kW, kH, 130);
+
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            double v = 135.0;
+            // 上方背景留边与车顶轮廓
+            if (y <= 1) v = 90.0 + (x * 3) % 25;
+            else if (y <= 7 && x >= 6 && x <= 20) v = 185.0 + ((x * 7 + y * 5) % 20);
+            // 下方车身与非对称前引擎盖/后备箱纹理
+            else if (y >= 8 && y <= 14 && x >= 2 && x <= 25) v = 195.0 + ((x * 11 + y * 13) % 30);
+            // 底部路面阴影
+            else if (y >= 15) v = 55.0 + ((x * 5) % 18);
+
+            // 后窗与前挡风玻璃（深色非对称区域）
+            if (y >= 3 && y <= 7 && x >= 8 && x <= 12) v = 42.0 + y * 4.0;
+            if (y >= 3 && y <= 7 && x >= 14 && x <= 19) v = 58.0 + (x - 14) * 5.0;
+            // 车门缝、车尾灯与车头大灯
+            if (x == 13 && y >= 8 && y <= 13) v = 70.0;
+            if (x >= 2 && x <= 3 && y >= 9 && y <= 11) v = 85.0;
+            if (x >= 24 && x <= 25 && y >= 9 && y <= 11) v = 248.0;
+
+            // 前后车轮（深色轮胎 + 亮色轮毂中心）
+            int d1 = (x - 7) * (x - 7) + (y - 14) * (y - 14);
+            int d2 = (x - 21) * (x - 21) + (y - 14) * (y - 14);
+            if (d1 <= 9 || d2 <= 9) v = 26.0;
+            if (d1 <= 1 || d2 <= 1) v = 220.0;
+
+            car.data[static_cast<size_t>(y) * kW + x] = clampU8(v);
+        }
+    }
+    return car;
+}
+
+// 按权重混合两张同尺寸图像块，模拟目标外观平滑渐变
+Image blendPatches(const Image& a, const Image& b, double alphaB) {
+    Image out;
+    out.width = a.width;
+    out.height = a.height;
+    const size_t n = static_cast<size_t>(a.width) * static_cast<size_t>(a.height);
+    out.data.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        double v = (1.0 - alphaB) * a.data[i] + alphaB * b.data[i];
+        out.data[i] = clampU8(v);
+    }
+    return out;
+}
+
+// 生成指定尺寸的纯随机噪声块，用于触发模板更新锚点护栏
+Image makeNoisePatch(int w, int h, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(0, 255);
+    Image out;
+    out.width = w;
+    out.height = h;
+    out.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (unsigned char& px : out.data) {
+        px = static_cast<unsigned char>(dist(rng));
+    }
+    return out;
+}
+
+// S3：目标区域灰度反色（255 - v），输出信息级检测结果
+void testColorInversion(const Image& baseFrame, const Image& templ, const Rect& gtRect) {
+    // 拷贝底图并对目标内部做灰度反色，保留边缘轮廓但反转亮度极性
+    Image invFrame = baseFrame;
+    for (int y = gtRect.y; y < gtRect.y + gtRect.h; ++y) {
+        for (int x = gtRect.x; x < gtRect.x + gtRect.w; ++x) {
+            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(invFrame.width) + static_cast<size_t>(x);
+            invFrame.data[idx] = static_cast<unsigned char>(255 - invFrame.data[idx]);
+        }
+    }
+
+    NccDetector det;
+    det.setTemplate(templ);
+    Rect searchRegion{gtRect.x - 30, gtRect.y - 30, gtRect.w + 60, gtRect.h + 60};
+    auto t0 = Clock::now();
+    auto boxes = det.detect(invFrame, searchRegion);
+    auto t1 = Clock::now();
+
+    BBox best{};
+    bool ok = pickBestCandidate(boxes, best);
+    double err = ok ? centerErrorPx(best.rect, gtRect) : -1.0;
+    printResultLine("S3 (Color Inversion)", "INFO", err, ok, best.score, elapsedMs(t0, t1),
+                    "invert=255-v, search=160x260, candidates=" + std::to_string(boxes.size()));
+}
+
+// 单尺度小车检测辅助函数：返回是否命中且误差 <= 2 px，同时累加热门指标
+bool runSmallVehicleCase(const Image& scene, const Image& templ, const Rect& gt,
+                         const Rect& searchRegion, double& maxErr, double& minScore, double& totalMs) {
+    NccDetector det;
+    det.setTemplate(templ);
+    auto t0 = Clock::now();
+    auto boxes = det.detect(scene, searchRegion);
+    totalMs += elapsedMs(t0, Clock::now());
+
+    BBox best{};
+    if (!pickBestCandidate(boxes, best)) return false;
+    double err = centerErrorPx(best.rect, gt);
+    maxErr = std::max(maxErr, err);
+    minScore = std::min(minScore, best.score);
+    return err <= 2.0;
+}
+
+// S4：28x18 远处小车多尺度（0.8x~1.3x）与边界安全验收
+bool testSmallVehicle(const Image& baseFrame) {
+    const Image car = makeSmallVehicleTemplate();
+    const Rect baseGt{620, 350, car.width, car.height};
+    const Rect localSearch{baseGt.x - 80, baseGt.y - 60, car.width + 160, car.height + 120};
+    double maxErr = 0.0, minScore = 1.0, totalMs = 0.0;
+    bool allOk = true;
+
+    for (double s : {0.8, 1.0, 1.3}) {
+        // 0.8x 缩放模板（测放大匹配），1.0x/1.3x 缩放场景目标（测多尺度小车定位）
+        Image scene = baseFrame;
+        Image usedTempl = car;
+        Rect gt = baseGt;
+        int sw = static_cast<int>(std::lround(car.width * s));
+        int sh = static_cast<int>(std::lround(car.height * s));
+        if (s < 1.0) {
+            usedTempl = resizeBilinear(car, sw, sh);
+            pasteImage(scene, car, gt.x, gt.y);
+        } else {
+            Image target = (s == 1.0) ? car : resizeBilinear(car, sw, sh);
+            gt = Rect{baseGt.x, baseGt.y, target.width, target.height};
+            pasteImage(scene, target, gt.x, gt.y);
+        }
+        if (!runSmallVehicleCase(scene, usedTempl, gt, localSearch, maxErr, minScore, totalMs)) {
+            allOk = false;
+        }
+    }
+
+    // 贴近左上角嵌入小车并传入越界搜索框，验证无越界崩溃且定位误差 <= 2 px
+    Image edgeScene = baseFrame;
+    const Rect edgeGt{4, 4, car.width, car.height};
+    pasteImage(edgeScene, car, edgeGt.x, edgeGt.y);
+    const Rect oobSearch{-16, -16, 120, 90};
+    SafeRunResult safeRes = runBoundaryCase(car, edgeScene, oobSearch);
+    if (safeRes.crashed || safeRes.hasNonFinite ||
+        !runSmallVehicleCase(edgeScene, car, edgeGt, oobSearch, maxErr, minScore, totalMs)) {
+        allOk = false;
+    }
+
+    printResultLine("S4 (Small Vehicle)", allOk ? "PASS" : "FAIL", maxErr, allOk, minScore, totalMs,
+                    "28x18, scales=0.8/1.0/1.3+edgeOOB");
+    return allOk;
+}
+
+// S5：在线模板更新平滑适应、三道防漂移护栏拦截与初始模板回滚验证
+bool testOnlineUpdateAndDriftGuard(const Image& baseFrame, const Image& templ, const Rect& gtRect) {
+    const Rect searchRegion{gtRect.x - 30, gtRect.y - 30, gtRect.w + 60, gtRect.h + 60};
+    const Image altPatch = generateRichTextureImage(gtRect.w, gtRect.h, 556677u);
+    NccDetector det;
+    det.setTemplate(templ);
+    auto t0 = Clock::now();
+
+    // 1. 连续 10 步外观平滑渐变（0.05 -> 0.50），验证在线更新维持高分
+    int smoothUpdated = 0;
+    double lastScore = 0.0, lastErr = 999.0;
+    for (int step = 1; step <= 10; ++step) {
+        Image frame = baseFrame;
+        pasteImage(frame, blendPatches(templ, altPatch, step * 0.05), gtRect.x, gtRect.y);
+        BBox best{};
+        if (!pickBestCandidate(det.detect(frame, searchRegion), best)) break;
+        lastScore = best.score;
+        lastErr = centerErrorPx(best.rect, gtRect);
+        if (det.updateTemplate(frame, best.rect, 0.15, 0.05)) ++smoothUpdated;
+    }
+    bool smoothOk = (smoothUpdated == 10 && lastErr <= 2.0 && lastScore >= 0.75);
+
+    // 2. 三道防漂移护栏：贴边框、缩框（50%）、纯随机噪声块均必须返回 false
+    bool edgeRej = !det.updateTemplate(baseFrame, Rect{2, gtRect.y, gtRect.w, gtRect.h}, 0.15, 0.05);
+    bool shrinkRej = !det.updateTemplate(baseFrame, Rect{gtRect.x + 25, gtRect.y + 50, gtRect.w / 2, gtRect.h / 2}, 0.15, 0.05);
+    Image noiseFrame = baseFrame;
+    pasteImage(noiseFrame, makeNoisePatch(gtRect.w, gtRect.h, 20260505u), gtRect.x, gtRect.y);
+    bool noiseRej = !det.updateTemplate(noiseFrame, gtRect, 0.15, 0.05);
+
+    // 3. 验证 resetToInitTemplate() 可恢复对初始目标的高分匹配
+    BBox beforeBest{}, afterBest{};
+    pickBestCandidate(det.detect(baseFrame, searchRegion), beforeBest);
+    bool hasReset = tryResetToInitTemplate(det);
+    bool resetOk = true;
+    if (hasReset) {
+        bool ok = pickBestCandidate(det.detect(baseFrame, searchRegion), afterBest);
+        resetOk = ok && centerErrorPx(afterBest.rect, gtRect) <= 2.0 &&
+                  afterBest.score >= 0.98 && afterBest.score >= beforeBest.score - 1e-6;
+    }
+
+    bool pass = smoothOk && edgeRej && shrinkRej && noiseRej && resetOk;
+    std::ostringstream extra;
+    extra << "smooth=" << smoothUpdated << "/10(" << std::fixed << std::setprecision(3) << lastScore
+          << "), guard=" << (edgeRej ? "E" : "x") << (shrinkRej ? "S" : "x") << (noiseRej ? "N" : "x")
+          << ", reset=";
+    if (hasReset) extra << afterBest.score;
+    else extra << "SKIP";
+    printResultLine("S5 (Update&Drift)", pass ? "PASS" : "FAIL", lastErr, smoothUpdated > 0,
+                    hasReset ? afterBest.score : lastScore, elapsedMs(t0, Clock::now()), extra.str());
+    return pass;
+}
+
 } // namespace
 
 int main() {
@@ -919,6 +1139,21 @@ int main() {
                         "half_brightness=0.6, search=160x260, candidates=" + std::to_string(boxes.size()));
     }
 
-    std::cout << "\n=== Summary: " << passCount << " PASS, " << failCount << " FAIL (S1/S2 informational only) ===\n";
+    // -------------------------------------------------------------------------
+    // S3 (Color/Contrast Inversion): info only
+    // -------------------------------------------------------------------------
+    testColorInversion(baseFrame, templ, gtRect);
+
+    // -------------------------------------------------------------------------
+    // S4 (Small Vehicle Target): 28x18 multi-scale (0.8x~1.3x) + edge OOB
+    // -------------------------------------------------------------------------
+    testSmallVehicle(baseFrame) ? ++passCount : ++failCount;
+
+    // -------------------------------------------------------------------------
+    // S5 (Online Update & Drift Guard): smooth update, 3 guards, init reset
+    // -------------------------------------------------------------------------
+    testOnlineUpdateAndDriftGuard(baseFrame, templ, gtRect) ? ++passCount : ++failCount;
+
+    std::cout << "\n=== Summary: " << passCount << " PASS, " << failCount << " FAIL (S1/S2/S3 informational only) ===\n";
     return (failCount == 0) ? 0 : 1;
 }

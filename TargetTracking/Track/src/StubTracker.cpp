@@ -401,181 +401,229 @@ void StubTracker::applyKalmanToLastRect()
 	int w = (int)kf_x_[2];
 	int h = (int)kf_x_[3];
 
-	//w，h可能因为Kalman噪声变成0或负数，所以设置其为1
-	if (w < 1)
+	// [Lead fix] 存在历史有效跟踪宽高或处于 COAST 态时钳制尺寸下限，彻底杜绝缩成极小框
+	if (lastTrackW_ > 0 && lastTrackH_ > 0)
 	{
-		w = 1;
+		const int minW = std::max(16, lastTrackW_ / 2);
+		const int minH = std::max(16, lastTrackH_ / 2);
+		if (w < minW) w = minW;
+		if (h < minH) h = minH;
+	}
+	else if (last_.state == 2)
+	{
+		if (w < 16) w = 16;
+		if (h < 16) h = 16;
 	}
 
-	if (h< 1)
-	{
-		h = 1;
-	}
+	//w，h可能因为Kalman噪声变成0或负数，所以设置其为1
+	if (w < 1) w = 1;
+	if (h < 1) h = 1;
 
 	last_.rect.x = (int)(kf_x_[0] - w / 2.0);
 	last_.rect.y = (int)(kf_x_[1] - h / 2.0);
 	last_.rect.w = w;
 	last_.rect.h = h;
-
 }
 
-void StubTracker::update(const vector<BBox>& candidates){
+// [Lead fix] 进入 LOST 时统一重置状态、滤波与暂存重捕框（保留 hasTrackedOnce_）
+void StubTracker::resetToLost()
+{
+	last_.state = 0;
+	has_smoothed_ = false;
+	box_count_ = 0;
+	box_next_ = 0;
+	kf_initialized_ = false;
+	mid_run_ = 0;
+	low_run_ = 0;
+	high_run_ = 0;
+	lastTrackW_ = 0;
+	lastTrackH_ = 0;
+	hasPendingReacq_ = false;
+}
+
+// [Lead fix] 冻结卡尔曼宽高速度并锁定为最近有效跟踪宽高，只允许外推中心
+void StubTracker::freezeCoastSize()
+{
+	kf_x_[6] = 0.0;
+	kf_x_[7] = 0.0;
+	if (lastTrackW_ > 0 && lastTrackH_ > 0)
+	{
+		kf_x_[2] = static_cast<double>(lastTrackW_);
+		kf_x_[3] = static_cast<double>(lastTrackH_);
+	}
+}
+
+// [Lead fix] 切入或维持 COAST 时立即冻结宽高并刷新输出框，避免首帧 COAST 残留负速度缩框
+void StubTracker::enterCoast()
+{
+	last_.state = 2;
 	if (kf_initialized_)
 	{
-		predictKalman();
+		freezeCoastSize();
 		applyKalmanToLastRect();
 	}
-	
-	
-	//没有候选:先coast，连续 lostFrames_ 帧才 lost
-	if (candidates.empty())
-	{
-		// [Lead fix] 空候选时衰减平滑分数，防止丢失前高分污染后续重检
-		if (has_smoothed_)
-		{
-			smoothed_score_ *= 0.5;
-		}
-		low_run_++;
-		high_run_ = 0;
-		mid_run_ = 0;
+}
 
-		if (low_run_ >= lostFrames_ || last_.rect.w <= 0 || last_.rect.h <= 0)
+// [Lead fix] 判断两帧候选框是否空间连贯：中心距不超过最大边长，或 IoU >= 0.20
+bool StubTracker::isSpatiallyConsistent(const tt::Rect& a, const tt::Rect& b)
+{
+	if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0)
+	{
+		return false;
+	}
+	const double acx = a.x + a.w * 0.5;
+	const double acy = a.y + a.h * 0.5;
+	const double bcx = b.x + b.w * 0.5;
+	const double bcy = b.y + b.h * 0.5;
+	const double dist = std::hypot(acx - bcx, acy - bcy);
+	const double maxSide = static_cast<double>(std::max(std::max(a.w, a.h), std::max(b.w, b.h)));
+	if (dist <= maxSide)
+	{
+		return true;
+	}
+
+	const int ix1 = std::max(a.x, b.x);
+	const int iy1 = std::max(a.y, b.y);
+	const int ix2 = std::min(a.x + a.w, b.x + b.w);
+	const int iy2 = std::min(a.y + a.h, b.y + b.h);
+	const int iw = std::max(0, ix2 - ix1);
+	const int ih = std::max(0, iy2 - iy1);
+	const double inter = static_cast<double>(iw) * static_cast<double>(ih);
+	const double uni = static_cast<double>(a.w) * a.h + static_cast<double>(b.w) * b.h - inter;
+	return (uni > 0.0) && (inter / uni >= 0.20);
+}
+
+// [Lead fix] LOST 重捕逻辑：首次初始化单帧锁定，丢失后重捕须连续 2 帧空间一致
+void StubTracker::handleReacquire(const tt::Rect& candRect, double rawScore)
+{
+	if (rawScore < highThreshold_)
+	{
+		hasPendingReacq_ = false;
+		has_smoothed_ = false;
+		last_.state = 0;
+		return;
+	}
+
+	if (hasTrackedOnce_)
+	{
+		// 首次出现高分候选先暂存，下一帧空间连贯再正式锁定
+		if (!hasPendingReacq_ || !isSpatiallyConsistent(pendingCand_, candRect))
 		{
-			last_.state = 0;//lost
+			pendingCand_ = candRect;
+			hasPendingReacq_ = true;
 			has_smoothed_ = false;
-
-			box_count_ = 0;
-			box_next_ = 0;
-
-			kf_initialized_ = false;
-			mid_run_ = 0;
-			low_run_ = 0;
-			high_run_ = 0;
-		}
-		else
-		{
-			last_.state = 2;//coast
-		}
-		return;
-	}
-	//选分数最高的候选
-	const BBox* best = &candidates[0];
-
-	for (const BBox& candidate : candidates)
-	{
-		if (candidate.score > best->score)
-		{
-			best = &candidate;
+			last_.state = 0;
+			return;
 		}
 	}
-	//对分数做EMA平滑
-	const double rawScore = best->score;
 
-	if (!has_smoothed_)
-	{
-		smoothed_score_ = rawScore;
-		has_smoothed_ = true;
-	}
-	else
-	{
-		smoothed_score_ = 0.5 * rawScore + 0.5 * smoothed_score_;//这里0.5还要根据现实情况调整
-	}
-	// [Lead fix] LOST->TRACKING 重捕获须达到 highThreshold_；移除会被 applyKalmanToLastRect 覆写的冗余 addBox
-	if (last_.state==0||last_.rect.w <= 0 || last_.rect.h <= 0)
-	{
-		if (smoothed_score_ >= highThreshold_)
-		{
-			resetKalman(best->rect);
-			applyKalmanToLastRect();
-			
-			last_.state = 1;//accept
-			
-			mid_run_ = 0;
-			low_run_ = 0;
-			high_run_ = 0;
+	// 正式锁定目标：重置卡尔曼并记录有效尺寸与首次锁定标记
+	resetKalman(candRect);
+	applyKalmanToLastRect();
+	lastTrackW_ = last_.rect.w;
+	lastTrackH_ = last_.rect.h;
+	last_.state = 1;
+	hasTrackedOnce_ = true;
+	hasPendingReacq_ = false;
+	smoothed_score_ = rawScore;
+	has_smoothed_ = true;
+	mid_run_ = 0;
+	low_run_ = 0;
+	high_run_ = 0;
+}
 
-		}
-		else
-		{
-			last_.state = 0;//lost
-		}
-		return;
-	}
-	//已经有目标，双阈值判断
+// [Lead fix] 已跟踪/滑行态双阈值转移，切入 COAST 时冻结宽高
+void StubTracker::updateTrackedState(const tt::Rect& bestRect)
+{
 	if (smoothed_score_ >= highThreshold_)
 	{
 		high_run_++;
 		mid_run_ = 0;
 		low_run_ = 0;
-
-		if (last_.state == 2 && high_run_ < 2) //滑行状态下必须连续帧数高分才可以切换为接受状态，这里的2帧可以根据后面实际情况进行调整
+		if (last_.state == 2 && high_run_ < 2)
 		{
-			last_.state = 2;
+			enterCoast();
+			return;
 		}
-		else
-		{
-			// [Lead fix] 以卡尔曼 applyKalmanToLastRect() 作为唯一平滑输出，移除被覆写的冗余 addBox
-			updateKalman(best->rect);
-			applyKalmanToLastRect();
-			last_.state = 1;
-		}
-
+		updateKalman(bestRect);
+		applyKalmanToLastRect();
+		lastTrackW_ = last_.rect.w;
+		lastTrackH_ = last_.rect.h;
+		last_.state = 1;
+		return;
 	}
-	else if (smoothed_score_ > lowThreshold_)
+	if (smoothed_score_ > lowThreshold_)
 	{
-		// [Lead fix] 中分累加 low_run_ 防止滑行死锁；state==1 维持期同步更新卡尔曼防止惯性飘框
+		// [Lead fix] 中分累加 low_run_ 防滑行死锁；state==1 维持期同步更新卡尔曼与尺寸
 		mid_run_++;
 		low_run_++;
 		high_run_ = 0;
-
-		if (last_.state == 1 && mid_run_ < 3)//接受状态必须连续帧数中分，才可以切换为滑行状态，这里的3帧可以根据后面实际情况进行调整
+		if (last_.state == 1 && mid_run_ < 3)
 		{
-			updateKalman(best->rect);
+			updateKalman(bestRect);
 			applyKalmanToLastRect();
+			lastTrackW_ = last_.rect.w;
+			lastTrackH_ = last_.rect.h;
 			last_.state = 1;
 		}
-		else if (low_run_ >= lostFrames_)
-		{
-			last_.state = 0;//lost
-			has_smoothed_ = false;
-
-			box_count_ = 0;
-			box_next_ = 0;
-
-			kf_initialized_ = false;
-			mid_run_ = 0;
-			low_run_ = 0;
-			high_run_ = 0;
-		}
-		else
-		{
-			last_.state = 2;
-		}
+		else if (low_run_ >= lostFrames_) resetToLost();
+		else enterCoast();
+		return;
 	}
-	else
+	low_run_++;
+	high_run_ = 0;
+	mid_run_ = 0;
+	if (low_run_ >= lostFrames_) resetToLost();
+	else enterCoast();
+}
+
+void StubTracker::update(const vector<BBox>& candidates){
+	if (kf_initialized_)
 	{
+		// [Lead fix] COAST 态预测前冻结宽高速度与尺寸，只外推目标中心
+		if (last_.state == 2) freezeCoastSize();
+		predictKalman();
+		applyKalmanToLastRect();
+	}
+
+	//没有候选:先coast，连续 lostFrames_ 帧才 lost
+	if (candidates.empty())
+	{
+		// [Lead fix] 已处于 LOST 状态时收到空候选必须保持 LOST 并清零暂存重捕框
+		if (last_.state == 0)
+		{
+			resetToLost();
+			return;
+		}
+		// [Lead fix] 空候选时衰减平滑分数，防止丢失前高分污染后续重检
+		if (has_smoothed_) smoothed_score_ *= 0.5;
 		low_run_++;
 		high_run_ = 0;
 		mid_run_ = 0;
-		if (low_run_ >= lostFrames_)
-		{
-			last_.state = 0;//lost
-			has_smoothed_ = false;
-
-			box_count_ = 0;
-			box_next_ = 0;
-
-			kf_initialized_ = false;
-			// [Lead fix] 进入 lost 时同步重置所有连帧计数器
-			mid_run_ = 0;
-			low_run_ = 0;
-			high_run_ = 0;
-		}
-		else
-		{
-			last_.state = 2;//coast
-		}
+		if (low_run_ >= lostFrames_ || last_.rect.w <= 0 || last_.rect.h <= 0) resetToLost();
+		else enterCoast();
+		return;
 	}
+
+	//选分数最高的候选
+	const BBox* best = &candidates[0];
+	for (const BBox& candidate : candidates)
+	{
+		if (candidate.score > best->score) best = &candidate;
+	}
+	const double rawScore = best->score;
+
+	// [Lead fix] LOST->TRACKING 重捕分支（先于 EMA 平滑，避免丢失期低分拖累重捕）
+	if (last_.state == 0 || last_.rect.w <= 0 || last_.rect.h <= 0)
+	{
+		handleReacquire(best->rect, rawScore);
+		return;
+	}
+
+	//对分数做EMA平滑
+	smoothed_score_ = has_smoothed_ ? (0.5 * rawScore + 0.5 * smoothed_score_) : rawScore;
+	has_smoothed_ = true;
+	updateTrackedState(best->rect);
 }
 
 TrackResult StubTracker::result()const {
