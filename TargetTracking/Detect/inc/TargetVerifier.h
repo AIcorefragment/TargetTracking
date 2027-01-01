@@ -649,6 +649,29 @@ public:
     float evalPartColorStrict(const HeliosIntegral& integral, float cx, float cy, float w, float h, float* minBandOut = nullptr) const {
         return partColor_.evalStrict(integral, cx, cy, w, h, minBandOut);
     }
+    // O(1) 纯 4x4 色彩打分（免 PatchTempl/C-HOG 提取，用于局部色彩抗拉偏快速搜寻）
+    float evalColor4x4Only(const HeliosIntegral& integral, float cx, float cy, float w, float h, float* z0Out = nullptr) const {
+        if (!protos_[0].valid || !integral.valid() || !integral.hasColor || !protos_[0].color.valid) {
+            if (z0Out) *z0Out = 0.0f;
+            return 0.0f;
+        }
+        const ExactColor4x4 candColor = ExactColor4x4::extract(integral, cx, cy, w, h);
+        if (!candColor.valid) {
+            if (z0Out) *z0Out = 0.0f;
+            return 0.0f;
+        }
+        const float z0 = ExactColor4x4::match(protos_[0].color, candColor);
+        if (z0Out) *z0Out = z0;
+        float bestC = z0;
+        if (t0Flip_.valid && t0Flip_.color.valid) {
+            bestC = std::max(bestC, ExactColor4x4::match(t0Flip_.color, candColor));
+        }
+        for (size_t i = 1; i < protos_.size(); ++i) {
+            if (!protos_[i].valid || !protos_[i].color.valid) continue;
+            bestC = std::max(bestC, ExactColor4x4::match(protos_[i].color, candColor));
+        }
+        return bestC;
+    }
     bool hasSideSnap() const { return sideSnap_.valid; }
 
     // 受控侧身结构快照：仅在稳态武装后的清晰过渡侧身帧抓拍（不进入主原型库，绝不抬升背景次优分）
