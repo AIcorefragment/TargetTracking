@@ -27,6 +27,9 @@ struct LocalGateInput {
     float deepPartScore = 0.0f;
     bool vehicleLikeTempl = false;
     float horizontalPartScore = 0.0f;
+    bool hsLockedMode = false;
+    float hsPartStruct = 0.0f;
+    float hsPartColor = 0.0f;
 };
 
 struct LocalGateDecision {
@@ -38,6 +41,7 @@ struct LocalGateDecision {
     bool colorSpecHold = false;
     bool partColOccHold = false;
     bool deepPartOccHold = false;
+    bool hsOccHold = false;
     bool partColGhostBrake = false;
     bool pureStructEscape = false;
     bool apceHealthy = false;
@@ -125,11 +129,20 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
         (in.deepPartScore >= 0.62f) && (out.t0Struct >= 0.14f) &&
         (ev.phi2d >= 0.14f) && (!useColor || ev.cScore >= 0.42f);
 
+    // 头肩兜底重捕过渡保活（仅高瘦行人头肩锁定后使用，直接校验顶部 40% 可见头肩锚点 s0 与色度，严禁学习/写入原型）
+    out.hsOccHold =
+        in.hsLockedMode && !in.vehicleLikeTempl && !in.nearEdge &&
+        out.apceHealthy && (in.dcfPeakVal >= 0.22f) &&
+        (in.hsPartStruct >= 0.52f) &&
+        (!useColor || in.hsPartColor >= 0.32f || in.hsPartStruct >= 0.64f);
+
     out.accepted = !out.partColGhostBrake &&
         (out.normalPass || out.strongAppearance || out.partialOccHold ||
-         out.colorTurnHold || out.colorSpecHold || out.partColOccHold || out.deepPartOccHold);
+         out.colorTurnHold || out.colorSpecHold || out.partColOccHold ||
+         out.deepPartOccHold || out.hsOccHold);
 
-    out.occOnlyHold = (out.partialOccHold || out.partColOccHold || out.deepPartOccHold || out.colorSpecHold) &&
+    out.occOnlyHold = (out.partialOccHold || out.partColOccHold || out.deepPartOccHold ||
+                       out.colorSpecHold || out.hsOccHold) &&
                       !(out.normalPass || out.strongAppearance || out.colorTurnHold);
 
     out.canLearn =

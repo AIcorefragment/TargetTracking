@@ -113,9 +113,25 @@ struct ChannelProfile {
     float tbdOccMinCScore;
 };
 
+struct HeadShoulderFallbackCfg {
+    float minAspectRatio = 1.80f;
+    float cropRatio = 0.40f;
+    int minTemplW = 20;
+    int minTemplH = 40;
+    int minScanDim = 24;
+    int lostThrottlePeriod = 5;
+    float minScore = 0.70f;
+    double minMargin = 0.25;
+    float minGrad = 0.50f;
+    float minS0 = 0.50f;
+    float minPhi2d = 0.30f;
+    float minZ0 = 0.45f;
+};
+
 constexpr TemplateClassifyCfg kTemplateClassifyCfg{};
 constexpr ScalePriorCfg kScalePriorCfg{};
 constexpr ColorSpecReacqCfg kColorSpecReacqCfg{};
+constexpr HeadShoulderFallbackCfg kHsFallbackCfg{};
 
 constexpr ChannelProfile kPedestrianProfile{
     false, 0.72f, 0.58f, 0.29f, 0.80,
@@ -254,6 +270,15 @@ void NccDetector::setTemplate(const tt::Image& templ) {
     lostFullFrames_ = 0;
     hasScalePrior_ = false;
     vehicleLikeTempl_ = false;
+    hsVerifier_.clear();
+    hsInitTempl_ = {};
+    hsEnabled_ = false;
+    hsLostTick_ = 0;
+    hsTbdValid_ = false;
+    hsTbdRect_ = {};
+    hsTbdHits_ = 0;
+    hsPendingLock_ = false;
+    hsLockedMode_ = false;
 
     if (templ.width <= 0 || templ.height <= 0 ||
         templ.data.size() < static_cast<size_t>(templ.width) * static_cast<size_t>(templ.height)) {
@@ -314,6 +339,22 @@ void NccDetector::setTemplate(const tt::Image& templ) {
     initHog_ = tt::detect::computeHogDescriptor(initTempl_, hogW_, hogH_);
     rawHog_ = initHog_;
     heliosVerifier_.initFromTemplate(initTempl_);
+
+    // 仅对非车辆通道的高瘦行人模板 (H/W >= 1.8) 预建顶部 40% 头肩子模板
+    if (!vehicleLikeTempl_ &&
+        initTempl_.width >= kHsFallbackCfg.minTemplW &&
+        initTempl_.height >= kHsFallbackCfg.minTemplH &&
+        static_cast<float>(initTempl_.height) >= kHsFallbackCfg.minAspectRatio * static_cast<float>(initTempl_.width)) {
+        const int hsH = std::max(16, static_cast<int>(std::lround(static_cast<float>(initTempl_.height) * kHsFallbackCfg.cropRatio)));
+        if (hsH < initTempl_.height) {
+            hsInitTempl_.width = initTempl_.width;
+            hsInitTempl_.height = hsH;
+            hsInitTempl_.data.assign(
+                initTempl_.data.begin(),
+                initTempl_.data.begin() + static_cast<size_t>(initTempl_.width) * static_cast<size_t>(hsH));
+            hsEnabled_ = hsVerifier_.initFromTemplate(hsInitTempl_);
+        }
+    }
 }
 
 // 绑定 3 通道 BGR 彩色初始模板至 HeliosVerifier 0 号不可变原型 T0 与镜像 T0_flip（含 4x4 亮度与 1x3 色彩预计算）
@@ -323,6 +364,9 @@ void NccDetector::setColorTemplate(const unsigned char* bgr, int width, int heig
     if (effStride < width * 3) return;
     if (initTempl_.width == width && initTempl_.height == height) {
         heliosVerifier_.initFromTemplate(initTempl_, bgr, width, height, effStride);
+        if (hsEnabled_ && hsInitTempl_.width == width && hsInitTempl_.height <= height) {
+            hsEnabled_ = hsVerifier_.initFromTemplate(hsInitTempl_, bgr, hsInitTempl_.width, hsInitTempl_.height, effStride);
+        }
         return;
     }
     if (width == rawInputTemplW_ && height == rawInputTemplH_ &&
@@ -331,6 +375,9 @@ void NccDetector::setColorTemplate(const unsigned char* bgr, int width, int heig
             static_cast<size_t>(templCropRect_.y) * static_cast<size_t>(effStride) +
             static_cast<size_t>(templCropRect_.x) * 3u;
         heliosVerifier_.initFromTemplate(initTempl_, cropPtr, templCropRect_.w, templCropRect_.h, effStride);
+        if (hsEnabled_ && hsInitTempl_.width == templCropRect_.w && hsInitTempl_.height <= templCropRect_.h) {
+            hsEnabled_ = hsVerifier_.initFromTemplate(hsInitTempl_, cropPtr, hsInitTempl_.width, hsInitTempl_.height, effStride);
+        }
     }
 }
 
@@ -360,6 +407,7 @@ void NccDetector::resetDcf() {
     lastDcfScore_ = 0.0;
     hasPrevSig_ = false;
     partialOccStreak_ = 0;
+    hsLockedMode_ = false;
 }
 
 // 64 点轻量帧指纹：跟踪态取当前跟踪框 ROI 内 32 点 + 全图 32 点，LOST 态取全图 64 点
@@ -440,6 +488,11 @@ void NccDetector::syncTrackState(const tt::Image& frame, const tt::Rect& box, in
             tbdHits_ = 0;
             tbdMisses_ = 0;
             hasTbdSig_ = false;
+            hsLostTick_ = 0;
+            hsTbdValid_ = false;
+            hsTbdHits_ = 0;
+            hsLockedMode_ = hsPendingLock_;
+            hsPendingLock_ = false;
             if (!heliosVerifier_.initialized()) {
                 const int padX = std::max(16, static_cast<int>(std::lround(clamped.w * 0.75)));
                 const int padY = std::max(16, static_cast<int>(std::lround(clamped.h * 0.75)));
@@ -592,19 +645,37 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     gateIn.partColScore = partColScore;
     gateIn.partColContrast = partColContrast;
     gateIn.vehicleLikeTempl = vehicleLikeTempl_;
+    gateIn.hsLockedMode = hsLockedMode_;
     // 仅车辆通道且纵向部件分不足时惰性计算横向左/右半区部件分（行人通道零开销且零行为变更）
     if (vehicleLikeTempl_ && bestEv.partScore < 0.56f && bestEv.structS >= 0.34f) {
         gateIn.horizontalPartScore = heliosVerifier_.evalHorizontalHalfPart(heliosInt_, bestCx, bestCy, useW, useH);
     }
 
     tt::detail::LocalGateDecision gate = tt::detail::evaluateLocalTrackGate(gateIn);
-    // 惰性触发深度部件校验：仅当常规与半遮挡门控均未通过且满足全部前置安全条件时计算，正常帧零开销
-    if (!gate.accepted && !gate.partColGhostBrake &&
+    // 惰性触发深度部件校验：仅当常规与半遮挡门控均未通过且满足前置安全条件（或处于头肩重捕过渡态）时计算，正常帧零开销
+    const bool needNormalDeepPart = !gate.accepted && !gate.partColGhostBrake &&
         stableTrackFrames_ >= 10 && !nearEdgeNow && partialOccStreak_ < 8 &&
         gate.apceHealthy && dcfOut.peakVal >= 0.22f && gate.t0Struct >= 0.14f &&
-        bestEv.phi2d >= 0.14f && (!useColor || bestEv.cScore >= 0.42f)) {
+        bestEv.phi2d >= 0.14f && (!useColor || bestEv.cScore >= 0.42f);
+    const bool needHsDeepPart = !gate.accepted && !gate.partColGhostBrake &&
+        hsLockedMode_ && hsEnabled_ && !vehicleLikeTempl_ && !nearEdgeNow &&
+        gate.apceHealthy && dcfOut.peakVal >= 0.22f;
+    if (needNormalDeepPart) {
         gateIn.deepPartScore = heliosVerifier_.evalDeepPart(heliosInt_, bestCx, bestCy, useW, useH);
+    }
+    if (needHsDeepPart) {
+        const float hsH = useH * kHsFallbackCfg.cropRatio;
+        const float hsCy = bestCy - 0.5f * (useH - hsH);
+        const auto hsEv = hsVerifier_.eval(heliosInt_, bestCx, hsCy, useW, hsH, frameIdx_);
+        gateIn.hsPartStruct = hsEv.s0;
+        gateIn.hsPartColor = hsEv.cScore;
+    }
+    if (needNormalDeepPart || needHsDeepPart) {
         gate = tt::detail::evaluateLocalTrackGate(gateIn);
+    }
+    if (hsLockedMode_ && gate.normalPass && gate.t0Struct >= 0.45f) {
+        // 下半身完整显露并高置信匹配整框 T0 时，自动退出头肩过渡态切回常规全图/局部跟踪
+        hsLockedMode_ = false;
     }
     const bool apceHealthy = gate.apceHealthy;
     const float effTotal = gate.effTotal;
@@ -685,7 +756,9 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         // 仅在高置信锚点对齐时温和跟进真实走近/走远尺度基准
         lastLockH_ = 0.92f * lastLockH_ + 0.08f * useH;
     }
-    if (!nearEdge && !lockBloatSuspect && !(vehicleLikeTempl_ && gate.occOnlyHold)) {
+    if (!nearEdge && !lockBloatSuspect &&
+        !(vehicleLikeTempl_ && gate.occOnlyHold) &&
+        !(hsLockedMode_ && !gate.normalPass)) {
         heliosVerifier_.maybeAddPrototype(
             heliosInt_, bestCx, bestCy, useW, useH, bestEv,
             apceHealthy, dcfOut.peakVal, frameIdx_, vehicleLikeTempl_);
@@ -1366,11 +1439,11 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
     // 1) 强置信目标 (>=0.72) 单帧秒锁；
     // 2) 中等边界候选 (0.60..0.72) 需跨 >=2 个唯一帧时空连续且具区分度，过滤单帧误锁/灰背景抖动；
     // 3) 显著突出但被半遮挡的目标 (0.44..0.60, margin>=0.14) 经 >=3 个唯一帧连续确认后提权锁定。
+    bool isUniqueFrame = true;
     if (isFullFrame && !dcfActive_ && !dedup.empty()) {
         auto& top = dedup[0];
         const double topMargin = sortedMarginsBuf_[0];
         const auto curSig = sampleFrameSig64(frame, tt::Rect{ 0, 0, 0, 0 });
-        bool isUniqueFrame = true;
         if (hasTbdSig_) {
             int maxD = 0;
             for (size_t k = 0; k < 64u; ++k) {
@@ -1466,11 +1539,282 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
     if (isFullFrame) {
         tt::detail::applyMarginGate(out);
     }
+    if (isFullFrame && !dcfActive_) {
+        const bool fullLocked = (!out.empty() && out[0].score >= 0.60);
+        if (!fullLocked && hsEnabled_ && !vehicleLikeTempl_) {
+            tt::BBox hsOut{};
+            if (runHeadShoulderFallback(frame, region, isUniqueFrame, hsOut)) {
+                hsPendingLock_ = true;
+                out.clear();
+                out.push_back(hsOut);
+            } else {
+                hsPendingLock_ = false;
+            }
+        } else {
+            hsPendingLock_ = false;
+            hsTbdValid_ = false;
+            hsTbdHits_ = 0;
+        }
+    }
     if (diagEnabled_ && !dcfActive_) {
         recordFullScanDiag(frame, dedup, out);
     }
     if (out.size() > 3u) out.resize(3u);
     return out;
+}
+
+// 高瘦行人上 40% 头肩子模板降频兜底：直接复用当前帧已建好的 heliosInt_，每 5 帧 LOST 触发一次，严格门控 + 2 帧 TBD 确认
+bool NccDetector::runHeadShoulderFallback(const tt::Image& frame,
+                                          const tt::Rect& region,
+                                          bool isUniqueFrame,
+                                          tt::BBox& outBox) {
+    if (!hsEnabled_ || vehicleLikeTempl_ || !heliosInt_.valid() ||
+        hsInitTempl_.width <= 0 || hsInitTempl_.height <= 0) {
+        return false;
+    }
+
+    // 仅在唯一帧递增节流计数；前 4 帧让位给常规整框冷启动，之后每 5 帧执行一次全图头肩扫描（命中首帧后次帧立即验证）
+    if (!isUniqueFrame) {
+        return false;
+    }
+    ++hsLostTick_;
+    if (!hsTbdValid_ && (hsLostTick_ < kHsFallbackCfg.lostThrottlePeriod ||
+                         (hsLostTick_ % kHsFallbackCfg.lostThrottlePeriod != 0))) {
+        return false;
+    }
+
+    const bool useColor = heliosInt_.hasColor && hsVerifier_.hasColorTemplate();
+    static constexpr float kHsScales[11] = {
+        0.42f, 0.50f, 0.58f, 0.67f, 0.77f, 0.88f, 1.00f, 1.14f, 1.30f, 1.48f, 1.66f
+    };
+
+    fusedPoolBuf_.clear();
+    structPoolBuf_.clear();
+    auto trimPool = [](std::vector<tt::BBox>& pool) {
+        if (pool.size() > 2048u) {
+            std::nth_element(pool.begin(), pool.begin() + 512, pool.end(),
+                [](const tt::BBox& a, const tt::BBox& b) { return a.score > b.score; });
+            pool.resize(512u);
+        }
+    };
+
+    int prevBw = -1, prevBh = -1;
+    for (float sc : kHsScales) {
+        const int bw = static_cast<int>(std::lround(static_cast<float>(hsInitTempl_.width) * sc));
+        const int bh = static_cast<int>(std::lround(static_cast<float>(hsInitTempl_.height) * sc));
+        if (bw == prevBw && bh == prevBh) continue;
+        if (bw < kHsFallbackCfg.minScanDim || bh < kHsFallbackCfg.minScanDim ||
+            bw > region.w || bh > region.h) {
+            continue;
+        }
+        prevBw = bw;
+        prevBh = bh;
+
+        const int stepX = std::max(4, bw / 5);
+        const int stepY = std::max(4, bh / 5);
+        const int maxX = region.x + region.w - bw;
+        const int maxY = region.y + region.h - bh;
+        for (int y = region.y; ; y += stepY) {
+            const bool lastY = (y >= maxY);
+            const int cy = lastY ? maxY : y;
+            for (int x = region.x; ; x += stepX) {
+                const bool lastX = (x >= maxX);
+                const int cx = lastX ? maxX : x;
+                const float sBox = hsVerifier_.evalStage1Box(heliosInt_, cx, cy, bw, bh);
+                if (sBox < -1.5f) {
+                    if (lastX) break;
+                    continue;
+                }
+                if (useColor) {
+                    const float sCol = hsVerifier_.evalStage1Color1x3(heliosInt_, cx, cy, bw, bh);
+                    const float sFused = 0.55f * std::max(0.0f, sBox) + 0.45f * sCol;
+                    if (sFused >= 0.36f) {
+                        fusedPoolBuf_.push_back(tt::BBox{ { cx, cy, bw, bh }, static_cast<double>(sFused) });
+                    }
+                    if (sBox >= 0.30f) {
+                        structPoolBuf_.push_back(tt::BBox{ { cx, cy, bw, bh }, static_cast<double>(sBox) });
+                    }
+                } else if (sBox >= 0.28f) {
+                    structPoolBuf_.push_back(tt::BBox{ { cx, cy, bw, bh }, static_cast<double>(sBox) });
+                }
+                if (lastX) break;
+            }
+            if (lastY) break;
+        }
+        trimPool(fusedPoolBuf_);
+        trimPool(structPoolBuf_);
+    }
+
+    std::vector<tt::BBox> stage1;
+    if (useColor) {
+        std::vector<tt::BBox> nmsF = tt::detect::nms(fusedPoolBuf_, 0.35);
+        if (nmsF.size() > 10u) nmsF.resize(10u);
+        std::vector<tt::BBox> nmsS = tt::detect::nms(structPoolBuf_, 0.35);
+        if (nmsS.size() > 4u) nmsS.resize(4u);
+        stage1 = std::move(nmsF);
+        for (const auto& s : nmsS) {
+            bool dup = false;
+            for (const auto& f : stage1) {
+                if (tt::detect::computeIoU(s.rect, f.rect) > 0.50) { dup = true; break; }
+            }
+            if (!dup) stage1.push_back(s);
+        }
+    } else {
+        stage1 = tt::detect::nms(structPoolBuf_, 0.35);
+        if (stage1.size() > 14u) stage1.resize(14u);
+    }
+    if (stage1.empty()) {
+        hsTbdValid_ = false;
+        hsTbdHits_ = 0;
+        return false;
+    }
+
+    auto makeRectClamped = [&](float cx, float cy, float w, float h) -> tt::Rect {
+        const int rw = std::clamp(static_cast<int>(std::lround(w)), 1, region.w);
+        const int rh = std::clamp(static_cast<int>(std::lround(h)), 1, region.h);
+        const int rx = std::clamp(static_cast<int>(std::lround(cx - static_cast<float>(rw) * 0.5f)),
+                                  region.x, region.x + region.w - rw);
+        const int ry = std::clamp(static_cast<int>(std::lround(cy - static_cast<float>(rh) * 0.5f)),
+                                  region.y, region.y + region.h - rh);
+        return { rx, ry, rw, rh };
+    };
+    auto refineHsCross = [&](HeliosStage2Cand& c, int step, int maxIters) {
+        if (step <= 0) return;
+        const float minCx = static_cast<float>(region.x) + c.w * 0.5f;
+        const float maxCx = static_cast<float>(region.x + region.w) - c.w * 0.5f;
+        const float minCy = static_cast<float>(region.y) + c.h * 0.5f;
+        const float maxCy = static_cast<float>(region.y + region.h) - c.h * 0.5f;
+        static constexpr int kDx[4] = { -1, 1, 0, 0 };
+        static constexpr int kDy[4] = { 0, 0, -1, 1 };
+        for (int it = 0; it < maxIters; ++it) {
+            bool moved = false;
+            const float bx = c.cx, by = c.cy;
+            for (int d = 0; d < 4; ++d) {
+                const float nx = std::clamp(bx + static_cast<float>(kDx[d] * step), minCx, maxCx);
+                const float ny = std::clamp(by + static_cast<float>(kDy[d] * step), minCy, maxCy);
+                if (nx == bx && ny == by) continue;
+                const auto ev = hsVerifier_.eval(heliosInt_, nx, ny, c.w, c.h, frameIdx_);
+                if (ev.total > c.ev.total) {
+                    c.ev = ev;
+                    c.cx = nx;
+                    c.cy = ny;
+                    moved = true;
+                }
+            }
+            if (!moved) break;
+        }
+    };
+
+    stage2Buf_.clear();
+    for (const auto& s1 : stage1) {
+        HeliosStage2Cand c{};
+        c.w = static_cast<float>(s1.rect.w);
+        c.h = static_cast<float>(s1.rect.h);
+        c.cx = static_cast<float>(s1.rect.x) + c.w * 0.5f;
+        c.cy = static_cast<float>(s1.rect.y) + c.h * 0.5f;
+        c.ev = hsVerifier_.eval(heliosInt_, c.cx, c.cy, c.w, c.h, frameIdx_);
+        const int step1 = std::max(2, std::min(s1.rect.w, s1.rect.h) / 8);
+        refineHsCross(c, step1, 2);
+        refineHsCross(c, std::max(1, step1 / 2), 2);
+        c.rect = makeRectClamped(c.cx, c.cy, c.w, c.h);
+        stage2Buf_.push_back(c);
+    }
+    std::sort(stage2Buf_.begin(), stage2Buf_.end(),
+        [](const HeliosStage2Cand& a, const HeliosStage2Cand& b) { return a.ev.total > b.ev.total; });
+
+    // Top-2 细化尺度与位置
+    const size_t refineTop = std::min<size_t>(2u, stage2Buf_.size());
+    for (size_t i = 0; i < refineTop; ++i) {
+        auto& c = stage2Buf_[i];
+        static constexpr float kFineMul[4] = { 0.92f, 0.96f, 1.04f, 1.08f };
+        const float ow = c.w, oh = c.h;
+        for (float mul : kFineMul) {
+            const float nw = std::clamp(ow * mul, static_cast<float>(kHsFallbackCfg.minScanDim), static_cast<float>(region.w));
+            const float nh = std::clamp(oh * mul, static_cast<float>(kHsFallbackCfg.minScanDim), static_cast<float>(region.h));
+            const auto ev = hsVerifier_.eval(heliosInt_, c.cx, c.cy, nw, nh, frameIdx_);
+            if (ev.total > c.ev.total + 0.002f) {
+                c.ev = ev;
+                c.w = nw;
+                c.h = nh;
+            }
+        }
+        refineHsCross(c, 2, 2);
+        refineHsCross(c, 1, 3);
+        c.rect = makeRectClamped(c.cx, c.cy, c.w, c.h);
+    }
+    std::sort(stage2Buf_.begin(), stage2Buf_.end(),
+        [](const HeliosStage2Cand& a, const HeliosStage2Cand& b) { return a.ev.total > b.ev.total; });
+
+    // 计算头肩非重叠主次峰 Margin（同时支持常规综合分与高置信多线索结构逃生舱，容忍模板色差且零 boost 零误锁）
+    const auto& best = stage2Buf_[0];
+    double secondTotal = 0.0;
+    double secondStruct = 0.0;
+    for (size_t j = 1; j < stage2Buf_.size(); ++j) {
+        if (tt::detect::computeIoU(best.rect, stage2Buf_[j].rect) < 0.20) {
+            secondTotal = std::max(secondTotal, static_cast<double>(stage2Buf_[j].ev.total));
+            secondStruct = std::max(secondStruct, static_cast<double>(stage2Buf_[j].ev.structS));
+        }
+    }
+    const double totalMargin = static_cast<double>(best.ev.total) - secondTotal;
+    const double structMargin = static_cast<double>(best.ev.structS) - secondStruct;
+
+    const bool hsStructEscape =
+        best.ev.useColor &&
+        (best.ev.structS >= 0.65f) &&
+        (best.ev.patchZncc >= 0.65f) &&
+        (best.ev.patchGrad >= 0.52f) &&
+        (best.ev.s0 >= kHsFallbackCfg.minS0) &&
+        (best.ev.phi2d >= kHsFallbackCfg.minPhi2d) &&
+        (structMargin >= kHsFallbackCfg.minMargin);
+    const bool hsTotalPass =
+        (best.ev.total >= kHsFallbackCfg.minScore) &&
+        (totalMargin >= kHsFallbackCfg.minMargin) &&
+        (best.ev.patchGrad >= kHsFallbackCfg.minGrad) &&
+        (best.ev.s0 >= kHsFallbackCfg.minS0) &&
+        (best.ev.phi2d >= kHsFallbackCfg.minPhi2d) &&
+        (!best.ev.useColor || best.ev.z0 >= kHsFallbackCfg.minZ0);
+    const bool strongHsHit = hsTotalPass || hsStructEscape;
+    const float hsEffScore = hsStructEscape
+        ? std::max(best.ev.total, best.ev.structS)
+        : best.ev.total;
+
+    if (!strongHsHit) {
+        hsTbdValid_ = false;
+        hsTbdHits_ = 0;
+        return false;
+    }
+
+    if (hsTbdValid_) {
+        const float prevCx = hsTbdRect_.x + hsTbdRect_.w * 0.5f;
+        const float prevCy = hsTbdRect_.y + hsTbdRect_.h * 0.5f;
+        const float dist = std::hypot(best.cx - prevCx, best.cy - prevCy);
+        const float maxDist = std::max(24.0f, 0.80f * std::max(best.w, best.h));
+        const float sr = (hsTbdRect_.h > 0) ? (best.h / static_cast<float>(hsTbdRect_.h)) : 1.0f;
+        if (dist <= maxDist && sr >= 0.70f && sr <= 1.45f) {
+            ++hsTbdHits_;
+            hsTbdRect_ = best.rect;
+        } else {
+            hsTbdRect_ = best.rect;
+            hsTbdHits_ = 1;
+        }
+    } else {
+        hsTbdValid_ = true;
+        hsTbdRect_ = best.rect;
+        hsTbdHits_ = 1;
+    }
+
+    if (hsTbdHits_ < 2) {
+        return false;
+    }
+
+    // 经连续 2 帧头肩确认后，按模板原纵横比反推整框并输出 >= 0.68 置信分供局部接管
+    const int fullW = std::clamp(best.rect.w, 1, frame.width);
+    const int targetH = static_cast<int>(std::lround(static_cast<float>(best.rect.h) / kHsFallbackCfg.cropRatio));
+    const int fullH = std::clamp(targetH, best.rect.h, std::max(best.rect.h, frame.height - best.rect.y));
+    const int fullX = std::clamp(best.rect.x, 0, std::max(0, frame.width - fullW));
+    const int fullY = std::clamp(best.rect.y, 0, std::max(0, frame.height - fullH));
+    outBox = tt::BBox{ tt::Rect{ fullX, fullY, fullW, fullH }, std::clamp(static_cast<double>(hsEffScore), 0.68, 0.85) };
+    return true;
 }
 
 std::vector<tt::BBox> NccDetector::detect(const tt::Image& frame, const tt::Rect& searchRegion) {

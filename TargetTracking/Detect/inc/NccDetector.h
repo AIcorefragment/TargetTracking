@@ -111,6 +111,17 @@ private:
     bool vehicleLikeTempl_ = false;
     bool hasScalePrior_ = false;
 
+    // 高瘦行人上 40% 头肩子模板降频兜底状态（仅 !vehicleLikeTempl_ && H/W >= 1.8 时启用）
+    tt::detail::HeliosVerifier hsVerifier_;
+    tt::Image hsInitTempl_;
+    bool hsEnabled_ = false;
+    int hsLostTick_ = 0;
+    bool hsTbdValid_ = false;
+    tt::Rect hsTbdRect_{};
+    int hsTbdHits_ = 0;
+    bool hsPendingLock_ = false;
+    bool hsLockedMode_ = false;
+
     // 当前帧非拥有 BGR 侧信道视图（1 通道灰度输入时为空指针，自动关闭色彩分支）
     const unsigned char* colorFramePtr_ = nullptr;
     int colorFrameW_ = 0;
@@ -142,4 +153,5 @@ private:
     bool isDuplicateFrame(const tt::Image& frame, const tt::Rect& roi);
     std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
     std::vector<tt::BBox> detectFullFrameHelios(const tt::Image& frame, const tt::Rect& region, bool isFullFrame);
+    bool runHeadShoulderFallback(const tt::Image& frame, const tt::Rect& region, bool isUniqueFrame, tt::BBox& outBox);
 };
