@@ -128,10 +128,34 @@ struct HeadShoulderFallbackCfg {
     float minZ0 = 0.45f;
 };
 
+struct LocalAntiDragCfg {
+    float minChromaConf = 0.35f;
+    int ambientGrid = 16;
+    int coarseDxMax = 12;
+    int coarseDyMax = 4;
+    int coarseStep = 4;
+    int fineStep = 2;
+    float maxDx = 14.0f;
+    float maxDy = 4.0f;
+    float minBand = 0.70f;
+    float minPartCol = 0.88f;
+    float minContrast = 0.10f;
+    float minCScore = 0.76f;
+    float minZ0 = 0.44f;
+    float domDeltaC = 0.10f;
+    float domDeltaMinB = 0.15f;
+};
+
+struct ProtoWriteGuardCfg {
+    float pedRelApceMinRatio = 0.65f;
+};
+
 constexpr TemplateClassifyCfg kTemplateClassifyCfg{};
 constexpr ScalePriorCfg kScalePriorCfg{};
 constexpr ColorSpecReacqCfg kColorSpecReacqCfg{};
 constexpr HeadShoulderFallbackCfg kHsFallbackCfg{};
+constexpr LocalAntiDragCfg kLocalAntiDragCfg{};
+constexpr ProtoWriteGuardCfg kProtoWriteGuardCfg{};
 
 constexpr ChannelProfile kPedestrianProfile{
     false, 0.72f, 0.58f, 0.29f, 0.80,
@@ -513,6 +537,165 @@ void NccDetector::syncTrackState(const tt::Image& frame, const tt::Rect& box, in
     }
 }
 
+// 局部中途下半身遮挡头肩惰性评估（仅非车辆高瘦行人且整框门控未通过时调用）
+tt::detail::HeliosVerifier::EvalResult NccDetector::evalLocalHsOcclusion(
+    const tt::Image& frame, const tt::DcfOutput& dcfOut,
+    float useW, float useH, float& hsBestCx, float& hsBestCy) {
+    const float hsH = useH * kHsFallbackCfg.cropRatio;
+    const float hsOffY = 0.5f * (useH - hsH);
+    auto hsEv = hsVerifier_.eval(heliosInt_, hsBestCx, hsBestCy - hsOffY, useW, hsH, frameIdx_);
+    if (!hsLockedMode_) {
+        // 中途下半身遮挡时整框十字精修易被遮挡物拉偏，同时检验未偏移的 DCF 峰并在小步长内对可见头肩微对齐
+        const auto hsDcfEv = hsVerifier_.eval(heliosInt_, dcfOut.cx, dcfOut.cy - hsOffY, useW, hsH, frameIdx_);
+        if (hsDcfEv.s0 > hsEv.s0) {
+            hsEv = hsDcfEv;
+            hsBestCx = dcfOut.cx;
+            hsBestCy = dcfOut.cy;
+        }
+        static constexpr int kDx[4] = { -1, 1, 0, 0 };
+        static constexpr int kDy[4] = { 0, 0, -1, 1 };
+        static constexpr int kHsSteps[2] = { 2, 1 };
+        for (int st : kHsSteps) {
+            const float baseX = hsBestCx;
+            const float baseY = hsBestCy;
+            for (int d = 0; d < 4; ++d) {
+                const float cx = std::clamp(baseX + static_cast<float>(kDx[d] * st), 0.0f, static_cast<float>(frame.width - 1));
+                const float cy = std::clamp(baseY + static_cast<float>(kDy[d] * st), 0.0f, static_cast<float>(frame.height - 1));
+                const auto ev = hsVerifier_.eval(heliosInt_, cx, cy - hsOffY, useW, hsH, frameIdx_);
+                if (ev.s0 > hsEv.s0) {
+                    hsEv = ev;
+                    hsBestCx = cx;
+                    hsBestCy = cy;
+                }
+            }
+        }
+    }
+    return hsEv;
+}
+
+// 高饱和行人局部色彩抗拉偏护栏（仅在常规门控被拒或仅靠 occOnlyHold 维持时惰性触发，绝不抢占正常健康帧）：
+// 临时以 16x16 全图稀疏采样还原全局灰世界基准，在工作图横向 ±14px、纵向 ±4px 内用 O(1) 色彩寻找真目标锚点，
+// 仅当候选同时满足绝对高色度反差与相对压倒性优势时回拉（调用方强制 occOnlyHold，禁学习/禁原型/禁 sideSnap_）。
+bool NccDetector::tryLocalColorAntiDrag(
+    const tt::Image& frame, const tt::DcfOutput& prevDcf,
+    float& bestCx, float& bestCy, float& useW, float& useH,
+    tt::detail::HeliosVerifier::EvalResult& bestEv) {
+    if (!prevDcf.valid || colorFramePtr_ == nullptr ||
+        colorFrameW_ != frame.width || colorFrameH_ != frame.height) {
+        return false;
+    }
+
+    const float savedFrameL = heliosInt_.frameL;
+    const float savedFrameC1 = heliosInt_.frameC1;
+    const float savedFrameC2 = heliosInt_.frameC2;
+    double sumL = 0.0, sumO1 = 0.0, sumO2 = 0.0;
+    int cnt = 0;
+    const int stepY = std::max(1, frame.height / kLocalAntiDragCfg.ambientGrid);
+    const int stepX = std::max(1, frame.width / kLocalAntiDragCfg.ambientGrid);
+    for (int y = stepY / 2; y < frame.height; y += stepY) {
+        const unsigned char* row = colorFramePtr_ + static_cast<size_t>(y) * static_cast<size_t>(colorFrameStride_);
+        for (int x = stepX / 2; x < frame.width; x += stepX) {
+            const int b = row[x * 3 + 0];
+            const int g = row[x * 3 + 1];
+            const int r = row[x * 3 + 2];
+            sumL += static_cast<double>((r * 77 + g * 150 + b * 29) >> 8);
+            sumO1 += static_cast<double>(r - g);
+            sumO2 += static_cast<double>(((r + g) >> 1) - b);
+            ++cnt;
+        }
+    }
+    if (cnt > 0) {
+        const float invN = 1.0f / static_cast<float>(cnt);
+        const float gL = static_cast<float>(sumL) * invN;
+        const float denom = std::max(gL, 12.0f) + 8.0f;
+        heliosInt_.frameL = gL;
+        heliosInt_.frameC1 = (static_cast<float>(sumO1) * invN) / denom;
+        heliosInt_.frameC2 = (static_cast<float>(sumO2) * invN) / denom;
+    }
+
+    float curMinB = 1.0f;
+    heliosVerifier_.evalPartColorStrict(heliosInt_, bestCx, bestCy, useW, useH, &curMinB);
+    const float curC = heliosVerifier_.evalColor4x4Only(heliosInt_, bestCx, bestCy, useW, useH);
+    const float anchorCx = prevDcf.cx;
+    const float anchorCy = prevDcf.cy;
+    const float maxX = static_cast<float>(frame.width - 1);
+    const float maxY = static_cast<float>(frame.height - 1);
+    float bestDragScore = -1.0f;
+    float dragCx = anchorCx;
+    float dragCy = anchorCy;
+    float dragPc = 0.0f;
+    float dragMinB = 0.0f;
+    float dragC = 0.0f;
+    float dragZ0 = 0.0f;
+    float dragCtr = 0.0f;
+
+    auto evalDragCand = [&](float cx, float cy) {
+        if (cx < 0.0f || cx > maxX || cy < 0.0f || cy > maxY) return;
+        float minB = 0.0f;
+        heliosVerifier_.evalPartColorStrict(heliosInt_, cx, cy, useW, useH, &minB);
+        if (minB < kLocalAntiDragCfg.minBand) return;
+        const float pc = heliosVerifier_.evalPartColor(heliosInt_, cx, cy, useW, useH);
+        if (pc < kLocalAntiDragCfg.minPartCol) return;
+        const float ctr = heliosVerifier_.evalPartColorContrast(heliosInt_, cx, cy, useW, useH);
+        if (ctr < kLocalAntiDragCfg.minContrast) return;
+        float z0 = 0.0f;
+        const float c = heliosVerifier_.evalColor4x4Only(heliosInt_, cx, cy, useW, useH, &z0);
+        if (c < kLocalAntiDragCfg.minCScore || z0 < kLocalAntiDragCfg.minZ0) return;
+        const float sc = 0.50f * pc + 0.50f * c + 0.50f * std::max(0.0f, ctr);
+        if (sc > bestDragScore) {
+            bestDragScore = sc;
+            dragCx = cx;
+            dragCy = cy;
+            dragPc = pc;
+            dragMinB = minB;
+            dragC = c;
+            dragZ0 = z0;
+            dragCtr = ctr;
+        }
+    };
+
+    for (int dy = -kLocalAntiDragCfg.coarseDyMax; dy <= kLocalAntiDragCfg.coarseDyMax; dy += kLocalAntiDragCfg.coarseStep) {
+        for (int dx = -kLocalAntiDragCfg.coarseDxMax; dx <= kLocalAntiDragCfg.coarseDxMax; dx += kLocalAntiDragCfg.coarseStep) {
+            evalDragCand(anchorCx + static_cast<float>(dx), anchorCy + static_cast<float>(dy));
+        }
+    }
+
+    bool anchored = false;
+    if (bestDragScore > 0.0f) {
+        const float baseX = dragCx;
+        const float baseY = dragCy;
+        for (int dy = -kLocalAntiDragCfg.fineStep; dy <= kLocalAntiDragCfg.fineStep; dy += kLocalAntiDragCfg.fineStep) {
+            for (int dx = -kLocalAntiDragCfg.fineStep; dx <= kLocalAntiDragCfg.fineStep; dx += kLocalAntiDragCfg.fineStep) {
+                if (dx == 0 && dy == 0) continue;
+                const float cx = baseX + static_cast<float>(dx);
+                const float cy = baseY + static_cast<float>(dy);
+                if (std::abs(cx - anchorCx) <= kLocalAntiDragCfg.maxDx &&
+                    std::abs(cy - anchorCy) <= kLocalAntiDragCfg.maxDy) {
+                    evalDragCand(cx, cy);
+                }
+            }
+        }
+        const bool dominant =
+            (dragC >= curC + kLocalAntiDragCfg.domDeltaC) ||
+            (dragMinB >= curMinB + kLocalAntiDragCfg.domDeltaMinB);
+        if (dominant && dragPc >= kLocalAntiDragCfg.minPartCol &&
+            dragMinB >= kLocalAntiDragCfg.minBand && dragC >= kLocalAntiDragCfg.minCScore &&
+            dragZ0 >= kLocalAntiDragCfg.minZ0 && dragCtr >= kLocalAntiDragCfg.minContrast) {
+            bestCx = dragCx;
+            bestCy = dragCy;
+            useW = prevDcf.w;
+            useH = prevDcf.h;
+            bestEv = heliosVerifier_.eval(heliosInt_, bestCx, bestCy, useW, useH, frameIdx_);
+            anchored = true;
+        }
+    }
+
+    heliosInt_.frameL = savedFrameL;
+    heliosInt_.frameC1 = savedFrameC1;
+    heliosInt_.frameC2 = savedFrameC2;
+    return anchored;
+}
+
 // 局部步进：已验证 DcfCore::detect -> 局部 1.5x ROI 积分图 -> TargetVerifier 验身与 4 槽原型维护
 std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     if (isDuplicateFrame(frame, lastDcfBox_)) {
@@ -664,13 +847,17 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         bestEv.phi2d >= 0.14f && (!useColor || bestEv.cScore >= 0.42f);
     const bool needHsDeepPart = !gate.accepted && !gate.partColGhostBrake &&
         hsEnabled_ && !vehicleLikeTempl_ && !nearEdgeNow &&
-        gate.apceHealthy && dcfOut.peakVal >= (hsLockedMode_ ? 0.22f : 0.26f);
+        gate.apceHealthy && dcfOut.peakVal >= (hsLockedMode_ ? tt::detail::kLocalGateCfg.hsInitPeakMin : tt::detail::kLocalGateCfg.hsMidPeakMin);
     const bool needSideSnap = !gate.accepted && !gate.partColGhostBrake &&
         gateIn.hasSideSnap && useColor && partColArmed &&
-        (heliosVerifier_.templateChromaConf() >= 0.35f) && gateIn.centerInFrame &&
-        gate.apceHealthy && (dcfOut.peakVal >= 0.45f) && (dcfOut.apce >= 22.0f) &&
-        (partColScore >= 0.84f) && (partColContrast >= 0.10f) &&
-        (bestEv.cScore >= 0.70f) && (bestEv.z0 >= 0.44f) && (bestEv.phi2d >= 0.18f);
+        (heliosVerifier_.templateChromaConf() >= tt::detail::kLocalGateCfg.sideChromaConfMin) && gateIn.centerInFrame &&
+        gate.apceHealthy && (dcfOut.peakVal >= tt::detail::kLocalGateCfg.sidePeakMin) &&
+        (dcfOut.apce >= tt::detail::kLocalGateCfg.sideApceMin) &&
+        (partColScore >= tt::detail::kLocalGateCfg.sidePartColMin) &&
+        (partColContrast >= tt::detail::kLocalGateCfg.sideContrastMin) &&
+        (bestEv.cScore >= tt::detail::kLocalGateCfg.sideCScoreMin) &&
+        (bestEv.z0 >= tt::detail::kLocalGateCfg.sideZ0Min) &&
+        (bestEv.phi2d >= tt::detail::kLocalGateCfg.sidePhi2dMin);
     if (needNormalDeepPart) {
         gateIn.deepPartScore = heliosVerifier_.evalDeepPart(heliosInt_, bestCx, bestCy, useW, useH);
     }
@@ -680,35 +867,7 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     float hsBestCx = bestCx;
     float hsBestCy = bestCy;
     if (needHsDeepPart) {
-        const float hsH = useH * kHsFallbackCfg.cropRatio;
-        const float hsOffY = 0.5f * (useH - hsH);
-        auto hsEv = hsVerifier_.eval(heliosInt_, bestCx, bestCy - hsOffY, useW, hsH, frameIdx_);
-        if (!hsLockedMode_) {
-            // 中途下半身遮挡时整框十字精修易被遮挡物拉偏，同时检验未偏移的 DCF 峰并在小步长内对可见头肩微对齐
-            const auto hsDcfEv = hsVerifier_.eval(heliosInt_, dcfOut.cx, dcfOut.cy - hsOffY, useW, hsH, frameIdx_);
-            if (hsDcfEv.s0 > hsEv.s0) {
-                hsEv = hsDcfEv;
-                hsBestCx = dcfOut.cx;
-                hsBestCy = dcfOut.cy;
-            }
-            static constexpr int kDx[4] = { -1, 1, 0, 0 };
-            static constexpr int kDy[4] = { 0, 0, -1, 1 };
-            static constexpr int kHsSteps[2] = { 2, 1 };
-            for (int st : kHsSteps) {
-                const float baseX = hsBestCx;
-                const float baseY = hsBestCy;
-                for (int d = 0; d < 4; ++d) {
-                    const float cx = std::clamp(baseX + static_cast<float>(kDx[d] * st), 0.0f, static_cast<float>(frame.width - 1));
-                    const float cy = std::clamp(baseY + static_cast<float>(kDy[d] * st), 0.0f, static_cast<float>(frame.height - 1));
-                    const auto ev = hsVerifier_.eval(heliosInt_, cx, cy - hsOffY, useW, hsH, frameIdx_);
-                    if (ev.s0 > hsEv.s0) {
-                        hsEv = ev;
-                        hsBestCx = cx;
-                        hsBestCy = cy;
-                    }
-                }
-            }
-        }
+        const auto hsEv = evalLocalHsOcclusion(frame, dcfOut, useW, useH, hsBestCx, hsBestCy);
         gateIn.hsPartStruct = hsEv.s0;
         gateIn.hsPartGrad = hsEv.patchGrad;
         gateIn.hsPartPhi2d = hsEv.phi2d;
@@ -726,117 +885,16 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         hsLockedMode_ = false;
     }
 
-    // 高饱和行人局部色彩抗拉偏护栏（仅在常规门控被拒或仅靠 occOnlyHold 维持时惰性触发，绝不抢占正常健康帧、绝不触碰车辆通道）：
-    // 局部 ROI 灰世界基准在前景遮挡物或高饱和跑道背景占满 ROI 时易发生色偏，故在仅触发帧内以 16x16 全图稀疏采样临时还原全局灰世界基准，
-    // 以上一帧稳定中心为基准在工作图横向 ±14px、纵向 ±4px 内用 O(1) 色彩寻找真目标锚点（防纯色彩纵向漂移），
-    // 仅当候选满足绝对高色度反差与相对压倒性优势时回拉并同步纠正 DCF 中心，严格强制 occOnlyHold（禁学习/禁原型/禁 sideSnap_）。
     bool colorAntiDragHold = false;
-    if ((!gate.accepted || gate.occOnlyHold) && !gate.partColGhostBrake && !vehicleLikeTempl_ && useColor && partColArmed &&
-        (heliosVerifier_.templateChromaConf() >= 0.35f) && prevDcf.valid &&
-        colorFramePtr_ != nullptr && colorFrameW_ == frame.width && colorFrameH_ == frame.height) {
-        const float savedFrameL = heliosInt_.frameL;
-        const float savedFrameC1 = heliosInt_.frameC1;
-        const float savedFrameC2 = heliosInt_.frameC2;
-        double sumL = 0.0, sumO1 = 0.0, sumO2 = 0.0;
-        int cnt = 0;
-        const int stepY = std::max(1, frame.height / 16);
-        const int stepX = std::max(1, frame.width / 16);
-        for (int y = stepY / 2; y < frame.height; y += stepY) {
-            const unsigned char* row = colorFramePtr_ + static_cast<size_t>(y) * static_cast<size_t>(colorFrameStride_);
-            for (int x = stepX / 2; x < frame.width; x += stepX) {
-                const int b = row[x * 3 + 0];
-                const int g = row[x * 3 + 1];
-                const int r = row[x * 3 + 2];
-                sumL += static_cast<double>((r * 77 + g * 150 + b * 29) >> 8);
-                sumO1 += static_cast<double>(r - g);
-                sumO2 += static_cast<double>(((r + g) >> 1) - b);
-                ++cnt;
-            }
+    if ((!gate.accepted || gate.occOnlyHold) && !gate.partColGhostBrake &&
+        !vehicleLikeTempl_ && useColor && partColArmed &&
+        (heliosVerifier_.templateChromaConf() >= kLocalAntiDragCfg.minChromaConf)) {
+        if (tryLocalColorAntiDrag(frame, prevDcf, bestCx, bestCy, useW, useH, bestEv)) {
+            colorAntiDragHold = true;
+            gate.accepted = true;
+            gate.occOnlyHold = true;
+            gate.canLearn = false;
         }
-        if (cnt > 0) {
-            const float invN = 1.0f / static_cast<float>(cnt);
-            const float gL = static_cast<float>(sumL) * invN;
-            const float denom = std::max(gL, 12.0f) + 8.0f;
-            heliosInt_.frameL = gL;
-            heliosInt_.frameC1 = (static_cast<float>(sumO1) * invN) / denom;
-            heliosInt_.frameC2 = (static_cast<float>(sumO2) * invN) / denom;
-        }
-
-        float curMinB = 1.0f;
-        heliosVerifier_.evalPartColorStrict(heliosInt_, bestCx, bestCy, useW, useH, &curMinB);
-        const float curC = heliosVerifier_.evalColor4x4Only(heliosInt_, bestCx, bestCy, useW, useH);
-        const float anchorCx = prevDcf.cx;
-        const float anchorCy = prevDcf.cy;
-        const float maxX = static_cast<float>(frame.width - 1);
-        const float maxY = static_cast<float>(frame.height - 1);
-        float bestDragScore = -1.0f;
-        float dragCx = anchorCx;
-        float dragCy = anchorCy;
-        float dragPc = 0.0f;
-        float dragMinB = 0.0f;
-        float dragC = 0.0f;
-        float dragZ0 = 0.0f;
-        float dragCtr = 0.0f;
-        auto evalDragCand = [&](float cx, float cy) {
-            if (cx < 0.0f || cx > maxX || cy < 0.0f || cy > maxY) return;
-            float minB = 0.0f;
-            heliosVerifier_.evalPartColorStrict(heliosInt_, cx, cy, useW, useH, &minB);
-            if (minB < 0.70f) return;
-            const float pc = heliosVerifier_.evalPartColor(heliosInt_, cx, cy, useW, useH);
-            if (pc < 0.88f) return;
-            const float ctr = heliosVerifier_.evalPartColorContrast(heliosInt_, cx, cy, useW, useH);
-            if (ctr < 0.10f) return;
-            float z0 = 0.0f;
-            const float c = heliosVerifier_.evalColor4x4Only(heliosInt_, cx, cy, useW, useH, &z0);
-            if (c < 0.76f || z0 < 0.44f) return;
-            const float sc = 0.50f * pc + 0.50f * c + 0.50f * std::max(0.0f, ctr);
-            if (sc > bestDragScore) {
-                bestDragScore = sc;
-                dragCx = cx;
-                dragCy = cy;
-                dragPc = pc;
-                dragMinB = minB;
-                dragC = c;
-                dragZ0 = z0;
-                dragCtr = ctr;
-            }
-        };
-        for (int dy = -4; dy <= 4; dy += 4) {
-            for (int dx = -12; dx <= 12; dx += 4) {
-                evalDragCand(anchorCx + static_cast<float>(dx), anchorCy + static_cast<float>(dy));
-            }
-        }
-        if (bestDragScore > 0.0f) {
-            const float baseX = dragCx;
-            const float baseY = dragCy;
-            for (int dy = -2; dy <= 2; dy += 2) {
-                for (int dx = -2; dx <= 2; dx += 2) {
-                    if (dx == 0 && dy == 0) continue;
-                    const float cx = baseX + static_cast<float>(dx);
-                    const float cy = baseY + static_cast<float>(dy);
-                    if (std::abs(cx - anchorCx) <= 14.0f && std::abs(cy - anchorCy) <= 4.0f) {
-                        evalDragCand(cx, cy);
-                    }
-                }
-            }
-            const bool dominant =
-                (dragC >= curC + 0.10f) || (dragMinB >= curMinB + 0.15f);
-            if (dominant && dragPc >= 0.88f && dragMinB >= 0.70f &&
-                dragC >= 0.76f && dragZ0 >= 0.44f && dragCtr >= 0.10f) {
-                bestCx = dragCx;
-                bestCy = dragCy;
-                useW = prevDcf.w;
-                useH = prevDcf.h;
-                bestEv = heliosVerifier_.eval(heliosInt_, bestCx, bestCy, useW, useH, frameIdx_);
-                colorAntiDragHold = true;
-                gate.accepted = true;
-                gate.occOnlyHold = true;
-                gate.canLearn = false;
-            }
-        }
-        heliosInt_.frameL = savedFrameL;
-        heliosInt_.frameC1 = savedFrameC1;
-        heliosInt_.frameC2 = savedFrameC2;
     }
 
     const bool apceHealthy = gate.apceHealthy;
@@ -927,7 +985,7 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         // 行人通道抗污染护栏：严禁在 occOnlyHold / APCE 相对骤降期写入动态原型 P1..P3（用相对比值而非硬下限，避免饿死远景低 APCE 小目标；车辆通道不变）
         const bool pedProtoSafe = vehicleLikeTempl_ ||
             (!gate.occOnlyHold &&
-             (preUpdateApceMean <= 1e-3f || dcfOut.apce >= 0.65f * preUpdateApceMean));
+             (preUpdateApceMean <= 1e-3f || dcfOut.apce >= kProtoWriteGuardCfg.pedRelApceMinRatio * preUpdateApceMean));
         if (pedProtoSafe) {
             heliosVerifier_.maybeAddPrototype(
                 heliosInt_, bestCx, bestCy, useW, useH, bestEv,

@@ -151,6 +151,13 @@ private:
                             const std::vector<tt::BBox>& finalOut) const;
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame, const tt::Rect& roi);
     bool isDuplicateFrame(const tt::Image& frame, const tt::Rect& roi);
+    tt::detail::HeliosVerifier::EvalResult evalLocalHsOcclusion(
+        const tt::Image& frame, const tt::DcfOutput& dcfOut,
+        float useW, float useH, float& hsBestCx, float& hsBestCy);
+    bool tryLocalColorAntiDrag(
+        const tt::Image& frame, const tt::DcfOutput& prevDcf,
+        float& bestCx, float& bestCy, float& useW, float& useH,
+        tt::detail::HeliosVerifier::EvalResult& bestEv);
     std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
     std::vector<tt::BBox> detectFullFrameHelios(const tt::Image& frame, const tt::Rect& region, bool isFullFrame);
     bool runHeadShoulderFallback(const tt::Image& frame, const tt::Rect& region, bool isUniqueFrame, tt::BBox& outBox);

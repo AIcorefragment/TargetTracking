@@ -9,6 +9,31 @@ namespace detail {
 
 // ==================== Helios-V12 局部跟踪门控与在线学习准入策略 ====================
 
+struct LocalGateCfg {
+    float hsInitPeakMin = 0.22f;
+    float hsInitStructMin = 0.52f;
+    float hsInitColorMin = 0.32f;
+    float hsInitStructEscape = 0.64f;
+
+    float hsMidPeakMin = 0.26f;
+    float hsMidStructMin = 0.56f;
+    float hsMidGradMin = 0.45f;
+    float hsMidPhi2dMin = 0.35f;
+    float hsMidColorMin = 0.42f;
+
+    float sideChromaConfMin = 0.35f;
+    float sidePeakMin = 0.45f;
+    float sideApceMin = 22.0f;
+    float sideStructMin = 0.45f;
+    float sidePartColMin = 0.84f;
+    float sideContrastMin = 0.10f;
+    float sideCScoreMin = 0.70f;
+    float sideZ0Min = 0.44f;
+    float sidePhi2dMin = 0.18f;
+};
+
+inline constexpr LocalGateCfg kLocalGateCfg{};
+
 struct LocalGateInput {
     HeliosVerifier::EvalResult ev{};
     float dcfPeakVal = 0.0f;
@@ -140,23 +165,30 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
     // 1) 头肩冷启动过渡态 (hsLockedMode) 维持原过渡门限；
     // 2) 常规中途下半身遮挡 (!hsLockedMode && hsEnabled) 采用收紧后的多线索头肩门限，防空背景漂移
     const bool hsInitHold =
-        in.hsLockedMode && (in.dcfPeakVal >= 0.22f) && (in.hsPartStruct >= 0.52f) &&
-        (!useColor || in.hsPartColor >= 0.32f || in.hsPartStruct >= 0.64f);
+        in.hsLockedMode && (in.dcfPeakVal >= kLocalGateCfg.hsInitPeakMin) &&
+        (in.hsPartStruct >= kLocalGateCfg.hsInitStructMin) &&
+        (!useColor || in.hsPartColor >= kLocalGateCfg.hsInitColorMin ||
+         in.hsPartStruct >= kLocalGateCfg.hsInitStructEscape);
     const bool hsMidHold =
-        !in.hsLockedMode && in.hsEnabled && (in.dcfPeakVal >= 0.26f) &&
-        (in.hsPartStruct >= 0.56f) && (in.hsPartGrad >= 0.45f) && (in.hsPartPhi2d >= 0.35f) &&
-        (!useColor || in.hsPartColor >= 0.42f);
+        !in.hsLockedMode && in.hsEnabled && (in.dcfPeakVal >= kLocalGateCfg.hsMidPeakMin) &&
+        (in.hsPartStruct >= kLocalGateCfg.hsMidStructMin) &&
+        (in.hsPartGrad >= kLocalGateCfg.hsMidGradMin) &&
+        (in.hsPartPhi2d >= kLocalGateCfg.hsMidPhi2dMin) &&
+        (!useColor || in.hsPartColor >= kLocalGateCfg.hsMidColorMin);
     out.hsOccHold =
         !in.vehicleLikeTempl && !in.nearEdge && out.apceHealthy && (hsInitHold || hsMidHold);
 
     // 只读侧身快照局部保活（仅非车辆高饱和行人、中心在画面内、强 DCF 峰/APCE + 3 段高色度反差 + 干净侧身结构，严禁学习/写入原型与覆写 sideSnap_）
     out.sideSnapHold =
         !in.vehicleLikeTempl && useColor && in.hasSideSnap && in.partColArmed &&
-        (in.templateChromaConf >= 0.35f) && in.centerInFrame &&
-        out.apceHealthy && (in.dcfPeakVal >= 0.45f) && (in.dcfApce >= 22.0f) &&
-        (in.sideSnapStruct >= 0.45f) && (in.partColScore >= 0.84f) &&
-        (in.partColContrast >= 0.10f) && (ev.cScore >= 0.70f) &&
-        (ev.z0 >= 0.44f) && (ev.phi2d >= 0.18f);
+        (in.templateChromaConf >= kLocalGateCfg.sideChromaConfMin) && in.centerInFrame &&
+        out.apceHealthy && (in.dcfPeakVal >= kLocalGateCfg.sidePeakMin) &&
+        (in.dcfApce >= kLocalGateCfg.sideApceMin) &&
+        (in.sideSnapStruct >= kLocalGateCfg.sideStructMin) &&
+        (in.partColScore >= kLocalGateCfg.sidePartColMin) &&
+        (in.partColContrast >= kLocalGateCfg.sideContrastMin) &&
+        (ev.cScore >= kLocalGateCfg.sideCScoreMin) &&
+        (ev.z0 >= kLocalGateCfg.sideZ0Min) && (ev.phi2d >= kLocalGateCfg.sidePhi2dMin);
 
     out.accepted = !out.partColGhostBrake &&
         (out.normalPass || out.strongAppearance || out.partialOccHold ||
