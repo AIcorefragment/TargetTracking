@@ -193,11 +193,24 @@ struct PatchTempl {
         const float yStart = cy - 0.5f * h;
         int bx[kW + 1];
         int by[kH + 1];
+        const int maxRelX = integral.width - 1;
+        const int maxRelY = integral.height - 1;
         for (int c = 0; c <= kW; ++c) {
-            bx[c] = static_cast<int>(std::lround(xStart + (static_cast<float>(c) * w) / static_cast<float>(kW)));
+            bx[c] = static_cast<int>(std::lround(xStart + (static_cast<float>(c) * w) / static_cast<float>(kW))) - integral.originX;
         }
         for (int r = 0; r <= kH; ++r) {
-            by[r] = static_cast<int>(std::lround(yStart + (static_cast<float>(r) * h) / static_cast<float>(kH)));
+            by[r] = static_cast<int>(std::lround(yStart + (static_cast<float>(r) * h) / static_cast<float>(kH))) - integral.originY;
+        }
+
+        // 预钳位行/列起止坐标与倒数宽/高，消除 384 次 rectMeanL 内的重复 clamp、stride 乘法与浮点除法
+        int x0c[kW], x1c[kW];
+        float invW[kW];
+        for (int c = 0; c < kW; ++c) {
+            const int l = std::clamp(bx[c], 0, maxRelX);
+            const int r = std::clamp(bx[c + 1], l + 1, integral.width);
+            x0c[c] = l;
+            x1c[c] = r;
+            invW[c] = 1.0f / static_cast<float>(r - l);
         }
 
         float g[kN];
@@ -205,17 +218,28 @@ struct PatchTempl {
         float colMean[kW]{};
         float sumAll = 0.0f;
         float sumWVal = 0.0f;
+        const int32_t* iLBase = integral.iL.data();
+        const size_t stride = static_cast<size_t>(integral.stride);
 
         for (int r = 0; r < kH; ++r) {
+            const int t = std::clamp(by[r], 0, maxRelY);
+            const int b = std::clamp(by[r + 1], t + 1, integral.height);
+            const float invH = 1.0f / static_cast<float>(b - t);
+            const int32_t* rowTop = iLBase + static_cast<size_t>(t) * stride;
+            const int32_t* rowBot = iLBase + static_cast<size_t>(b) * stride;
             float rSum = 0.0f;
             const size_t rowOff = static_cast<size_t>(r) * kW;
+            const float* wRow = ew.w.data() + rowOff;
             for (int c = 0; c < kW; ++c) {
-                const float v = integral.rectMeanL(bx[c], by[r], bx[c + 1], by[r + 1]);
+                const int l = x0c[c];
+                const int rr = x1c[c];
+                const int32_t s = rowBot[rr] - rowTop[rr] - rowBot[l] + rowTop[l];
+                const float v = static_cast<float>(s) * (invW[c] * invH);
                 const size_t idx = rowOff + static_cast<size_t>(c);
                 g[idx] = v;
                 rSum += v;
                 colMean[c] += v;
-                sumWVal += ew.w[idx] * v;
+                sumWVal += wRow[c] * v;
             }
             rowMean[r] = rSum * (1.0f / static_cast<float>(kW));
             sumAll += rSum;
@@ -363,28 +387,45 @@ struct PatchTempl {
                                         const EllipticWeights16x24& ew = ellipticWeights16x24()) {
         PatchMatchDetail d;
         if (!tmpl.valid || !cand.valid) return d;
-        float dotZ = 0.0f;
-        float dotG = 0.0f;
+        // 拆分为 4 段连续 96 像素无分支区间（96 = 12 * 8 floats），彻底消除内循环分支以便 MSVC AVX2 向量化
+        float zBand[4]{};
+        float gBand[4]{};
         float dot2 = 0.0f;
-        float dotZS[kStrips]{};
-        float dotGS[kStrips]{};
-        constexpr size_t kRow6 = 6u * static_cast<size_t>(kW);
-        constexpr size_t kRow12 = 12u * static_cast<size_t>(kW);
-        constexpr size_t kRow18 = 18u * static_cast<size_t>(kW);
-        for (size_t i = 0; i < kN; ++i) {
-            const float wv = ew.w[i];
-            const float wz = wv * tmpl.dw[i] * cand.dw[i];
-            const float wg = wv * (tmpl.gx[i] * cand.gx[i] + tmpl.gy[i] * cand.gy[i]);
-            dotZ += wz;
-            dotG += wg;
-            dot2 += tmpl.p2d[i] * cand.p2d[i];
-            if (i < kRow12) { dotZS[0] += wz; dotGS[0] += wg; }
-            if (i >= kRow6 && i < kRow18) { dotZS[1] += wz; dotGS[1] += wg; }
-            if (i >= kRow12) { dotZS[2] += wz; dotGS[2] += wg; }
+        const float* wPtr = ew.w.data();
+        const float* tDw = tmpl.dw.data();
+        const float* cDw = cand.dw.data();
+        const float* tGx = tmpl.gx.data();
+        const float* cGx = cand.gx.data();
+        const float* tGy = tmpl.gy.data();
+        const float* cGy = cand.gy.data();
+        const float* tP2 = tmpl.p2d.data();
+        const float* cP2 = cand.p2d.data();
+        constexpr size_t kBandN = 6u * static_cast<size_t>(kW);
+        for (int band = 0; band < 4; ++band) {
+            const size_t base = static_cast<size_t>(band) * kBandN;
+            float bz = 0.0f;
+            float bg = 0.0f;
+            float bp = 0.0f;
+            for (size_t k = 0; k < kBandN; ++k) {
+                const size_t i = base + k;
+                const float wv = wPtr[i];
+                bz += wv * tDw[i] * cDw[i];
+                bg += wv * (tGx[i] * cGx[i] + tGy[i] * cGy[i]);
+                bp += tP2[i] * cP2[i];
+            }
+            zBand[band] = bz;
+            gBand[band] = bg;
+            dot2 += bp;
         }
+        const float dotZ = (zBand[0] + zBand[1]) + (zBand[2] + zBand[3]);
+        const float dotG = (gBand[0] + gBand[1]) + (gBand[2] + gBand[3]);
+        const float dotZS[kStrips] = { zBand[0] + zBand[1], zBand[1] + zBand[2], zBand[2] + zBand[3] };
+        const float dotGS[kStrips] = { gBand[0] + gBand[1], gBand[1] + gBand[2], gBand[2] + gBand[3] };
         float dotH = 0.0f;
+        const float* tH = tmpl.chog.data();
+        const float* cH = cand.chog.data();
         for (size_t i = 0; i < kHogDim; ++i) {
-            dotH += tmpl.chog[i] * cand.chog[i];
+            dotH += tH[i] * cH[i];
         }
 
         const float regZ = ew.sumW * 36.0f;
@@ -758,6 +799,205 @@ public:
         liveSlot_.col1x3 = Color1x3Templ{};
         liveSlot_.valid = true;
         liveSlot_.lastUsedFrame = 0;
+    }
+
+    // Stage-1 多尺度行/尺度预计算上下文（将 clamp、lround、stride 乘法与倒数面积外提至尺度/行级）
+    struct Stage1ScaleCtx {
+        int bxOff[5]{};
+        int byOff[5]{};
+        float boxInvArea[16]{};
+        float boxUnits[6][16]{};
+        int numBoxSlots = 0;
+
+        int colOffX0 = 0;
+        int colOffX1 = 0;
+        int colOffY[4]{};
+        float colInvArea[3]{};
+        float lScale = 1.0f;
+        float bgC1 = 0.0f;
+        float bgC2 = 0.0f;
+        Color1x3Templ colSlots[4]{};
+        int numColSlots = 0;
+        bool boxReady = false;
+        bool colReady = false;
+    };
+
+    struct Stage1RowCtx {
+        const int32_t* boxRowL[5]{};
+        const int32_t* colRowL[4]{};
+        const int32_t* colRowO1[4]{};
+        const int32_t* colRowO2[4]{};
+    };
+
+    bool prepareStage1Scale(const HeliosIntegral& integral, int bw, int bh, bool wantColor, Stage1ScaleCtx& ctx) const {
+        ctx = Stage1ScaleCtx{};
+        if (!protos_[0].valid || !protos_[0].box4x4.valid || !integral.valid() || bw < 4 || bh < 4) {
+            return false;
+        }
+        ctx.bxOff[0] = 0;
+        ctx.bxOff[1] = bw >> 2;
+        ctx.bxOff[2] = bw >> 1;
+        ctx.bxOff[3] = (bw * 3) >> 2;
+        ctx.bxOff[4] = bw;
+        ctx.byOff[0] = 0;
+        ctx.byOff[1] = bh >> 2;
+        ctx.byOff[2] = bh >> 1;
+        ctx.byOff[3] = (bh * 3) >> 2;
+        ctx.byOff[4] = bh;
+        for (int r = 0; r < 4; ++r) {
+            const int ch = ctx.byOff[r + 1] - ctx.byOff[r];
+            if (ch <= 0) return false;
+            for (int c = 0; c < 4; ++c) {
+                const int cw = ctx.bxOff[c + 1] - ctx.bxOff[c];
+                if (cw <= 0) return false;
+                ctx.boxInvArea[r * 4 + c] = 1.0f / static_cast<float>(cw * ch);
+            }
+        }
+
+        auto pushBoxSlot = [&](const Box4x4Templ& bt, float scaleMul) {
+            if (!bt.valid || ctx.numBoxSlots >= 6) return;
+            float* dst = ctx.boxUnits[ctx.numBoxSlots++];
+            for (int i = 0; i < 16; ++i) dst[i] = bt.unit[static_cast<size_t>(i)] * scaleMul;
+        };
+        pushBoxSlot(protos_[0].box4x4, 1.0f);
+        if (liveSlot_.valid && liveSlot_.box4x4.valid) pushBoxSlot(liveSlot_.box4x4, 1.0f);
+        if (t0Flip_.valid && t0Flip_.box4x4.valid) pushBoxSlot(t0Flip_.box4x4, 0.96f);
+        for (size_t i = 1; i < protos_.size(); ++i) {
+            if (protos_[i].valid && protos_[i].box4x4.valid) pushBoxSlot(protos_[i].box4x4, 1.0f);
+        }
+        ctx.boxReady = (ctx.numBoxSlots > 0);
+
+        if (wantColor && integral.hasColor && protos_[0].col1x3.valid) {
+            const float fw = static_cast<float>(bw);
+            const float fh = static_cast<float>(bh);
+            const float halfW = 0.5f * fw;
+            ctx.colOffX0 = static_cast<int>(std::lround(halfW - 0.38f * fw));
+            ctx.colOffX1 = static_cast<int>(std::lround(halfW + 0.38f * fw));
+            ctx.colOffY[0] = 0;
+            ctx.colOffY[1] = static_cast<int>(std::lround(fh * (1.0f / 3.0f)));
+            ctx.colOffY[2] = static_cast<int>(std::lround(fh * (2.0f / 3.0f)));
+            ctx.colOffY[3] = bh;
+            const int cw = ctx.colOffX1 - ctx.colOffX0;
+            bool okCol = (cw > 0);
+            for (int b = 0; b < 3; ++b) {
+                const int ch = ctx.colOffY[b + 1] - ctx.colOffY[b];
+                if (ch <= 0) { okCol = false; break; }
+                ctx.colInvArea[b] = 1.0f / static_cast<float>(cw * ch);
+            }
+            if (okCol) {
+                ctx.lScale = 128.0f / std::max(integral.frameL, 24.0f);
+                ctx.bgC1 = integral.hasAmbientContext ? (0.85f * integral.frameC1) : 0.0f;
+                ctx.bgC2 = integral.hasAmbientContext ? (0.85f * integral.frameC2) : 0.0f;
+                ctx.colSlots[ctx.numColSlots++] = protos_[0].col1x3;
+                for (size_t i = 1; i < protos_.size(); ++i) {
+                    if (protos_[i].valid && protos_[i].col1x3.valid && ctx.numColSlots < 4) {
+                        ctx.colSlots[ctx.numColSlots++] = protos_[i].col1x3;
+                    }
+                }
+                ctx.colReady = (ctx.numColSlots > 0);
+            }
+        }
+        return ctx.boxReady;
+    }
+
+    static void prepareStage1Row(const HeliosIntegral& integral, int y, const Stage1ScaleCtx& ctx, Stage1RowCtx& rctx) {
+        const int relY = y - integral.originY;
+        const size_t stride = static_cast<size_t>(integral.stride);
+        const int32_t* iL = integral.iL.data();
+        for (int r = 0; r < 5; ++r) {
+            rctx.boxRowL[r] = iL + static_cast<size_t>(relY + ctx.byOff[r]) * stride;
+        }
+        if (ctx.colReady) {
+            const int32_t* iO1 = integral.iO1.data();
+            const int32_t* iO2 = integral.iO2.data();
+            for (int b = 0; b < 4; ++b) {
+                const size_t off = static_cast<size_t>(relY + ctx.colOffY[b]) * stride;
+                rctx.colRowL[b] = iL + off;
+                rctx.colRowO1[b] = iO1 + off;
+                rctx.colRowO2[b] = iO2 + off;
+            }
+        }
+    }
+
+    // Stage-1 零 clamp/零除法/紧凑向量化 4x4 Box-WZNCC（数学等价于 evalStage1Box）
+    static float evalStage1BoxFast(int relX, const Stage1ScaleCtx& ctx, const Stage1RowCtx& rctx) {
+        const int x0 = relX + ctx.bxOff[0];
+        const int x1 = relX + ctx.bxOff[1];
+        const int x2 = relX + ctx.bxOff[2];
+        const int x3 = relX + ctx.bxOff[3];
+        const int x4 = relX + ctx.bxOff[4];
+        const int xs[5] = { x0, x1, x2, x3, x4 };
+
+        float candG[16];
+        float sumWG = 0.0f;
+        float sumWG2 = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            const int32_t* rt = rctx.boxRowL[r];
+            const int32_t* rb = rctx.boxRowL[r + 1];
+            const int base = r * 4;
+            for (int c = 0; c < 4; ++c) {
+                const int xl = xs[c];
+                const int xr = xs[c + 1];
+                const int idx = base + c;
+                const float g = static_cast<float>(rb[xr] - rt[xr] - rb[xl] + rt[xl]) * ctx.boxInvArea[idx];
+                candG[idx] = g;
+                const float wi = ExactColor4x4::kCellW[idx];
+                sumWG += wi * g;
+                sumWG2 += wi * g * g;
+            }
+        }
+
+        const float candMean = sumWG * (1.0f / ExactColor4x4::kSumW);
+        const float candSq = std::max(0.0f, sumWG2 - ExactColor4x4::kSumW * candMean * candMean);
+        if (candSq < ExactColor4x4::kSumW * 4.0f) return -2.0f;
+        const float invDen = 1.0f / std::sqrt(std::max(candSq, ExactColor4x4::kSumW * 36.0f));
+
+        float best = -1e9f;
+        for (int s = 0; s < ctx.numBoxSlots; ++s) {
+            const float* u = ctx.boxUnits[s];
+            float dot = 0.0f;
+            for (int i = 0; i < 16; ++i) dot += u[i] * candG[i];
+            const float sc = dot * invDen;
+            if (sc > best) best = sc;
+        }
+        return std::clamp(best, -1.0f, 1.0f);
+    }
+
+    // Stage-1 零 lround/零 clamp/零面积除法 1x3 色彩初筛（数学等价于 evalStage1Color1x3）
+    static float evalStage1Color1x3Fast(int relX, const Stage1ScaleCtx& ctx, const Stage1RowCtx& rctx) {
+        const int x0 = relX + ctx.colOffX0;
+        const int x1 = relX + ctx.colOffX1;
+        float c1[3], c2[3], normL[3];
+        for (int b = 0; b < 3; ++b) {
+            const float invA = ctx.colInvArea[b];
+            const float mL = static_cast<float>(rctx.colRowL[b + 1][x1] - rctx.colRowL[b][x1]
+                                              - rctx.colRowL[b + 1][x0] + rctx.colRowL[b][x0]) * invA;
+            const float mO1 = static_cast<float>(rctx.colRowO1[b + 1][x1] - rctx.colRowO1[b][x1]
+                                               - rctx.colRowO1[b + 1][x0] + rctx.colRowO1[b][x0]) * invA;
+            const float mO2 = static_cast<float>(rctx.colRowO2[b + 1][x1] - rctx.colRowO2[b][x1]
+                                               - rctx.colRowO2[b + 1][x0] + rctx.colRowO2[b][x0]) * invA;
+            const float invDen = 1.0f / (std::max(mL, 12.0f) + 8.0f);
+            c1[b] = mO1 * invDen - ctx.bgC1;
+            c2[b] = mO2 * invDen - ctx.bgC2;
+            normL[b] = mL * ctx.lScale;
+        }
+        constexpr float kInvSigC2 = 1.0f / (0.24f * 0.24f);
+        constexpr float kInvSigL2 = 1.0f / (52.0f * 52.0f);
+        float best = 0.0f;
+        for (int s = 0; s < ctx.numColSlots; ++s) {
+            const Color1x3Templ& a = ctx.colSlots[s];
+            float sim = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                const float d1 = a.c1[k] - c1[k];
+                const float d2 = a.c2[k] - c2[k];
+                const float sC = 1.0f / (1.0f + (d1 * d1 + d2 * d2) * kInvSigC2);
+                const float dL = a.normL[k] - normL[k];
+                const float sL = 1.0f / (1.0f + (dL * dL) * kInvSigL2);
+                sim += Color1x3Templ::kBandW[k] * sC * (0.55f + 0.45f * sL);
+            }
+            if (sim > best) best = sim;
+        }
+        return std::clamp(best, 0.0f, 1.0f);
     }
 
     // Stage-1 O(1) 4x4 Box-WZNCC（跨 T0 / liveSlot_ / T0_flip / 活跃原型取最大响应，平坦窗早退）

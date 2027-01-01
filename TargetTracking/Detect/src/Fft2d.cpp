@@ -10,11 +10,98 @@ namespace {
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 
+// 预计算 N <= 64（2^1..2^6）的位反转表与单精度旋转因子表，消除热路径逐次 cos/sin 与 double 递推
+struct SmallFftLut {
+    static constexpr int kMaxLog2 = 6;
+    static constexpr int kMaxN = 1 << kMaxLog2;
+    int bitRev[kMaxLog2 + 1][kMaxN]{};
+    // 每级蝶形 half = 1, 2, 4, 8, 16, 32 共需 1+2+4+8+16+32 = 63 个旋转因子
+    float twFwdRe[kMaxN]{};
+    float twFwdIm[kMaxN]{};
+    float twInvRe[kMaxN]{};
+    float twInvIm[kMaxN]{};
+
+    SmallFftLut() {
+        for (int lg = 1; lg <= kMaxLog2; ++lg) {
+            const int n = 1 << lg;
+            for (int i = 0; i < n; ++i) {
+                int rev = 0;
+                for (int b = 0; b < lg; ++b) {
+                    if (i & (1 << b)) rev |= (1 << (lg - 1 - b));
+                }
+                bitRev[lg][i] = rev;
+            }
+        }
+        for (int half = 1; half < kMaxN; half <<= 1) {
+            const double step = kTwoPi / static_cast<double>(half << 1);
+            for (int j = 0; j < half; ++j) {
+                const double ang = step * static_cast<double>(j);
+                const float c = static_cast<float>(std::cos(ang));
+                const float s = static_cast<float>(std::sin(ang));
+                twFwdRe[half + j] = c;
+                twFwdIm[half + j] = -s;
+                twInvRe[half + j] = c;
+                twInvIm[half + j] = s;
+            }
+        }
+    }
+};
+
+const SmallFftLut& smallFftLut() {
+    static const SmallFftLut kLut;
+    return kLut;
+}
+
 // 迭代位反转 Radix-2 Cooley-Tukey 1D FFT（原地变换，inverse=true 时除以 n）
 void fft1dInPlace(Complex* data, int n, bool inverse) {
     if (!data || n <= 1 || !isPowerOfTwo(n)) return;
 
-    // 1. 位反转重排输入序列
+    if (n <= SmallFftLut::kMaxN) {
+        const SmallFftLut& lut = smallFftLut();
+        int lg = 0;
+        for (int t = n; t > 1; t >>= 1) ++lg;
+        const int* rev = lut.bitRev[lg];
+        for (int i = 0; i < n; ++i) {
+            const int j = rev[i];
+            if (i < j) std::swap(data[i], data[j]);
+        }
+
+        const float* twRe = inverse ? lut.twInvRe : lut.twFwdRe;
+        const float* twIm = inverse ? lut.twInvIm : lut.twFwdIm;
+        for (int half = 1; half < n; half <<= 1) {
+            const int len = half << 1;
+            const float* wRe = twRe + half;
+            const float* wIm = twIm + half;
+            for (int i = 0; i < n; i += len) {
+                Complex* lo = data + i;
+                Complex* hi = data + i + half;
+                for (int j = 0; j < half; ++j) {
+                    const float wr = wRe[j];
+                    const float wi = wIm[j];
+                    const float br = hi[j].re;
+                    const float bi = hi[j].im;
+                    const float vr = br * wr - bi * wi;
+                    const float vi = br * wi + bi * wr;
+                    const float ur = lo[j].re;
+                    const float ui = lo[j].im;
+                    lo[j].re = ur + vr;
+                    lo[j].im = ui + vi;
+                    hi[j].re = ur - vr;
+                    hi[j].im = ui - vi;
+                }
+            }
+        }
+        if (inverse) {
+            const float invN = 1.0f / static_cast<float>(n);
+            for (int i = 0; i < n; ++i) {
+                data[i].re *= invN;
+                data[i].im *= invN;
+            }
+        }
+        return;
+    }
+
+    // 1. 位反转重排输入序列（大尺寸回退路径）
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;

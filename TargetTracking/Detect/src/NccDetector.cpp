@@ -1222,20 +1222,32 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
             scalePrior *= kScalePriorCfg.softOutOfRangePenalty;
         }
 
+        tt::detail::HeliosVerifier::Stage1ScaleCtx s1Ctx{};
+        const bool fastReady = heliosVerifier_.prepareStage1Scale(heliosInt_, bw, bh, useColor, s1Ctx);
+        tt::detail::HeliosVerifier::Stage1RowCtx r1Ctx{};
+        const int origX = heliosInt_.originX;
+
         for (int y = region.y; ; y += stepY) {
             const bool lastY = (y >= maxY);
             const int cy = lastY ? maxY : y;
+            if (fastReady) {
+                tt::detail::HeliosVerifier::prepareStage1Row(heliosInt_, cy, s1Ctx, r1Ctx);
+            }
             for (int x = region.x; ; x += stepX) {
                 const bool lastX = (x >= maxX);
                 const int cx = lastX ? maxX : x;
 
-                const float sBox = heliosVerifier_.evalStage1Box(heliosInt_, cx, cy, bw, bh);
+                const float sBox = fastReady
+                    ? tt::detail::HeliosVerifier::evalStage1BoxFast(cx - origX, s1Ctx, r1Ctx)
+                    : heliosVerifier_.evalStage1Box(heliosInt_, cx, cy, bw, bh);
                 if (sBox < -1.5f) {
                     if (lastX) break;
                     continue;
                 }
                 if (useColor) {
-                    const float sCol = heliosVerifier_.evalStage1Color1x3(heliosInt_, cx, cy, bw, bh);
+                    const float sCol = (fastReady && s1Ctx.colReady)
+                        ? tt::detail::HeliosVerifier::evalStage1Color1x3Fast(cx - origX, s1Ctx, r1Ctx)
+                        : heliosVerifier_.evalStage1Color1x3(heliosInt_, cx, cy, bw, bh);
                     const float sFused = (0.55f * std::max(0.0f, sBox) + 0.45f * sCol) * scalePrior;
                     if (sFused >= 0.30f) {
                         fusedPool.push_back(tt::BBox{ { cx, cy, bw, bh }, static_cast<double>(sFused) });
@@ -1843,19 +1855,30 @@ bool NccDetector::runHeadShoulderFallback(const tt::Image& frame,
         const int stepY = std::max(4, bh / 5);
         const int maxX = region.x + region.w - bw;
         const int maxY = region.y + region.h - bh;
+        tt::detail::HeliosVerifier::Stage1ScaleCtx s1Ctx{};
+        const bool fastReady = hsVerifier_.prepareStage1Scale(heliosInt_, bw, bh, useColor, s1Ctx);
+        tt::detail::HeliosVerifier::Stage1RowCtx r1Ctx{};
+        const int origX = heliosInt_.originX;
         for (int y = region.y; ; y += stepY) {
             const bool lastY = (y >= maxY);
             const int cy = lastY ? maxY : y;
+            if (fastReady) {
+                tt::detail::HeliosVerifier::prepareStage1Row(heliosInt_, cy, s1Ctx, r1Ctx);
+            }
             for (int x = region.x; ; x += stepX) {
                 const bool lastX = (x >= maxX);
                 const int cx = lastX ? maxX : x;
-                const float sBox = hsVerifier_.evalStage1Box(heliosInt_, cx, cy, bw, bh);
+                const float sBox = fastReady
+                    ? tt::detail::HeliosVerifier::evalStage1BoxFast(cx - origX, s1Ctx, r1Ctx)
+                    : hsVerifier_.evalStage1Box(heliosInt_, cx, cy, bw, bh);
                 if (sBox < -1.5f) {
                     if (lastX) break;
                     continue;
                 }
                 if (useColor) {
-                    const float sCol = hsVerifier_.evalStage1Color1x3(heliosInt_, cx, cy, bw, bh);
+                    const float sCol = (fastReady && s1Ctx.colReady)
+                        ? tt::detail::HeliosVerifier::evalStage1Color1x3Fast(cx - origX, s1Ctx, r1Ctx)
+                        : hsVerifier_.evalStage1Color1x3(heliosInt_, cx, cy, bw, bh);
                     const float sFused = 0.55f * std::max(0.0f, sBox) + 0.45f * sCol;
                     if (sFused >= 0.36f) {
                         fusedPoolBuf_.push_back(tt::BBox{ { cx, cy, bw, bh }, static_cast<double>(sFused) });

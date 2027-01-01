@@ -123,7 +123,8 @@ struct ExactColor4x4 {
 
         float upperAcc = 0.0f;
         float lowerAcc = 0.0f;
-        for (size_t i = 0; i < kCells; ++i) {
+        // 拆分为上下各 8 格无分支循环，便于 MSVC AVX2 8-wide 向量化
+        for (size_t i = 0; i < 8u; ++i) {
             const float d1 = a.c1[i] - b.c1[i];
             const float d2 = a.c2[i] - b.c2[i];
             const float sC = 1.0f / (1.0f + (d1 * d1 + d2 * d2) * kInvSigC2);
@@ -138,9 +139,24 @@ struct ExactColor4x4 {
             const float dbl = a.normL[i] - b.normL[i];
             const float sBL = 1.0f / (1.0f + (dbl * dbl) * kInvSigBL2);
 
-            const float wSim = kCellW[i] * (0.55f * sC + 0.45f * sDc) * (0.45f + 0.55f * sRL) * (0.50f + 0.50f * sBL);
-            if (i < 8u) upperAcc += wSim;
-            else lowerAcc += wSim;
+            upperAcc += kCellW[i] * (0.55f * sC + 0.45f * sDc) * (0.45f + 0.55f * sRL) * (0.50f + 0.50f * sBL);
+        }
+        for (size_t i = 8u; i < kCells; ++i) {
+            const float d1 = a.c1[i] - b.c1[i];
+            const float d2 = a.c2[i] - b.c2[i];
+            const float sC = 1.0f / (1.0f + (d1 * d1 + d2 * d2) * kInvSigC2);
+
+            const float dd1 = a.dc1[i] - b.dc1[i];
+            const float dd2 = a.dc2[i] - b.dc2[i];
+            const float sDc = 1.0f / (1.0f + (dd1 * dd1 + dd2 * dd2) * kInvSigDc2);
+
+            const float drl = a.relL[i] - b.relL[i];
+            const float sRL = 1.0f / (1.0f + (drl * drl) * kInvSigRL2);
+
+            const float dbl = a.normL[i] - b.normL[i];
+            const float sBL = 1.0f / (1.0f + (dbl * dbl) * kInvSigBL2);
+
+            lowerAcc += kCellW[i] * (0.55f * sC + 0.45f * sDc) * (0.45f + 0.55f * sRL) * (0.50f + 0.50f * sBL);
         }
         const float fullSim = (upperAcc + lowerAcc) / kSumW;
         const float halfBest = std::max(upperAcc, lowerAcc) / kHalfSumW;

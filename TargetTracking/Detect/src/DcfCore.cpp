@@ -119,7 +119,7 @@ DcfOutput DcfCore::state() const {
     return out;
 }
 
-// 以 (cx, cy) 为中心按双线性插值采样 ROI（越界自动边界像素复制）
+// 以 (cx, cy) 为中心按双线性插值采样 ROI（越界自动边界像素复制；预计算 X 索引消除内循环重复计算）
 void DcfCore::extractPatch(const Image& frame, float cx, float cy, float roiW, float roiH,
                            int outW, int outH, std::vector<float>& out) const {
     out.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH));
@@ -130,22 +130,50 @@ void DcfCore::extractPatch(const Image& frame, float cx, float cy, float roiW, f
     const float maxX = static_cast<float>(frame.width - 1);
     const float maxY = static_cast<float>(frame.height - 1);
 
+    int stackX0[256];
+    int stackX1[256];
+    float stackTx[256];
+    std::vector<int> heapX0, heapX1;
+    std::vector<float> heapTx;
+    int* x0Tbl = stackX0;
+    int* x1Tbl = stackX1;
+    float* txTbl = stackTx;
+    if (outW > 256) {
+        heapX0.resize(static_cast<size_t>(outW));
+        heapX1.resize(static_cast<size_t>(outW));
+        heapTx.resize(static_cast<size_t>(outW));
+        x0Tbl = heapX0.data();
+        x1Tbl = heapX1.data();
+        txTbl = heapTx.data();
+    }
+    const int lastX = frame.width - 1;
+    for (int u = 0; u < outW; ++u) {
+        const float fx = std::clamp(cx + (static_cast<float>(u) - halfU) * stepX, 0.0f, maxX);
+        const int x0 = static_cast<int>(fx);
+        x0Tbl[u] = x0;
+        x1Tbl[u] = (x0 < lastX) ? (x0 + 1) : lastX;
+        txTbl[u] = fx - static_cast<float>(x0);
+    }
+
+    const int lastY = frame.height - 1;
     for (int v = 0; v < outH; ++v) {
-        float fy = std::clamp(cy + (static_cast<float>(v) - halfV) * stepY, 0.0f, maxY);
-        int y0 = static_cast<int>(fy);
-        int y1 = std::min(y0 + 1, frame.height - 1);
-        float ty = fy - static_cast<float>(y0);
+        const float fy = std::clamp(cy + (static_cast<float>(v) - halfV) * stepY, 0.0f, maxY);
+        const int y0 = static_cast<int>(fy);
+        const int y1 = (y0 < lastY) ? (y0 + 1) : lastY;
+        const float ty = fy - static_cast<float>(y0);
         const unsigned char* r0 = &frame.data[static_cast<size_t>(y0) * static_cast<size_t>(frame.width)];
         const unsigned char* r1 = &frame.data[static_cast<size_t>(y1) * static_cast<size_t>(frame.width)];
+        float* dst = &out[static_cast<size_t>(v) * static_cast<size_t>(outW)];
 
         for (int u = 0; u < outW; ++u) {
-            float fx = std::clamp(cx + (static_cast<float>(u) - halfU) * stepX, 0.0f, maxX);
-            int x0 = static_cast<int>(fx);
-            int x1 = std::min(x0 + 1, frame.width - 1);
-            float tx = fx - static_cast<float>(x0);
-            float top = static_cast<float>(r0[x0]) + (static_cast<float>(r0[x1]) - static_cast<float>(r0[x0])) * tx;
-            float bot = static_cast<float>(r1[x0]) + (static_cast<float>(r1[x1]) - static_cast<float>(r1[x0])) * tx;
-            out[static_cast<size_t>(v) * static_cast<size_t>(outW) + static_cast<size_t>(u)] = top + (bot - top) * ty;
+            const int x0 = x0Tbl[u];
+            const int x1 = x1Tbl[u];
+            const float tx = txTbl[u];
+            const float r00 = static_cast<float>(r0[x0]);
+            const float r10 = static_cast<float>(r1[x0]);
+            const float top = r00 + (static_cast<float>(r0[x1]) - r00) * tx;
+            const float bot = r10 + (static_cast<float>(r1[x1]) - r10) * tx;
+            dst[u] = top + (bot - top) * ty;
         }
     }
 }
