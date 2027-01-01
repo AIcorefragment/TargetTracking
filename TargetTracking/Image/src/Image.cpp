@@ -6,10 +6,11 @@
 
 namespace tt {
         //校验
+    // [Lead fix] 兼容 >= w*h 缓冲长度，统一替代原 Detect/ImageOps::cropImage
     static bool validGray(const Image& im)
     {
         return im.width > 0 && im.height > 0 &&
-            im.data.size() == (size_t)im.width * im.height;
+            im.data.size() >= (size_t)im.width * im.height;
     }
 
     static bool validColor(const ColorImage& im)
@@ -401,53 +402,6 @@ namespace tt {
         return true;
     }
 
-    // 结构件
-
-    Pyramid buildPyramid(const Image& src)
-    {
-        Pyramid p;
-        if (!validGray(src)) return p;
-        p.L[0] = src;
-        p.L[1] = downsample(src, 2);
-        p.L[2] = downsample(p.L[1], 2);
-        return p;
-    }
-
-    IntegralImage makeIntegral(const Image& src)
-    {
-        IntegralImage ii;
-        if (!validGray(src)) return ii;
-        ii.width = src.width; ii.height = src.height;
-        int w = src.width + 1, h = src.height + 1;
-        ii.sum.assign((size_t)w * h, 0);
-
-        for (int y = 0; y < src.height; ++y) {
-            int64_t rowSum = 0;
-            for (int x = 0; x < src.width; ++x) {
-                rowSum += src.data[(size_t)y * src.width + x];
-                ii.sum[(size_t)(y + 1) * w + (x + 1)] =
-                    ii.sum[(size_t)y * w + (x + 1)] + rowSum;
-            }
-        }
-        return ii;
-    }
-
-    // 任意矩形求和：4 次加减，O(1)
-    int64_t rectSum(const IntegralImage& ii, const Rect& r)
-    {
-        if (ii.sum.size() != (size_t)(ii.width + 1) * (ii.height + 1)) return 0;
-        int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
-        int x1 = std::min(ii.width, r.x + r.w);
-        int y1 = std::min(ii.height, r.y + r.h);
-        if (x1 <= x0 || y1 <= y0) return 0;
-
-        int w = ii.width + 1;
-        return ii.sum[(size_t)y1 * w + x1]
-            - ii.sum[(size_t)y0 * w + x1]
-            - ii.sum[(size_t)y1 * w + x0]
-            + ii.sum[(size_t)y0 * w + x0];
-    }
-
     // 可选
 
     Image gammaLUT(const Image& src, double gamma)
@@ -465,5 +419,156 @@ namespace tt {
         for (size_t i = 0; i < src.data.size(); ++i)
             out.data[i] = lut[src.data[i]];
         return out;
+    }
+
+    // [Lead fix] 以下通用几何与图像基础算子统一归位至 Image 模块（择优替代原重复实现）
+
+    Rect clampRect(const Rect& r, int imgW, int imgH)
+    {
+        if (imgW <= 0 || imgH <= 0 || r.w <= 0 || r.h <= 0) return { 0, 0, 0, 0 };
+        const int64_t x2 = static_cast<int64_t>(r.x) + r.w;
+        const int64_t y2 = static_cast<int64_t>(r.y) + r.h;
+        const int64_t nx1 = std::max<int64_t>(0, r.x);
+        const int64_t ny1 = std::max<int64_t>(0, r.y);
+        const int64_t nx2 = std::min<int64_t>(imgW, x2);
+        const int64_t ny2 = std::min<int64_t>(imgH, y2);
+        if (nx2 <= nx1 || ny2 <= ny1) return { 0, 0, 0, 0 };
+        return { static_cast<int>(nx1), static_cast<int>(ny1),
+                 static_cast<int>(nx2 - nx1), static_cast<int>(ny2 - ny1) };
+    }
+
+    // [Lead fix] 快速盒式均值降采样（供 main.cpp 与 bench_video.cpp 统一复用）
+    Image downsampleBox(const Image& src, int factor)
+    {
+        if (factor <= 1) return src;
+        if (!validGray(src)) return Image();
+        Image dst;
+        dst.width = src.width / factor;
+        dst.height = src.height / factor;
+        if (dst.width <= 0 || dst.height <= 0) return Image();
+        dst.data.resize(static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height));
+        const int area = factor * factor;
+        for (int y = 0; y < dst.height; ++y) {
+            for (int x = 0; x < dst.width; ++x) {
+                int sum = 0;
+                for (int j = 0; j < factor; ++j) {
+                    for (int i = 0; i < factor; ++i) {
+                        sum += src.at(x * factor + i, y * factor + j);
+                    }
+                }
+                dst.data[static_cast<size_t>(y) * static_cast<size_t>(dst.width) + static_cast<size_t>(x)] =
+                    static_cast<unsigned char>(sum / area);
+            }
+        }
+        return dst;
+    }
+
+    // [Lead fix] 按视频宽度自适应计算降采样倍率（1280->2, 1920->3, 2560->4），并保护小目标模板短边 >= 16
+    int computeAdaptiveDs(int frameW, int templW, int templH)
+    {
+        const int safeW = (frameW > 0) ? frameW : 1280;
+        int ds = std::clamp(static_cast<int>(std::lround(safeW / 640.0)), 1, 6);
+        if (std::min(templW, templH) >= 16) {
+            while (ds > 1 && std::min(templW / ds, templH / ds) < 16) {
+                --ds;
+            }
+        }
+        return ds;
+    }
+
+    // [Lead fix] 纯整数 2x2 盒式下采样（零灰度漂移，供金字塔与单测复用）
+    Image downsample2x(const Image& src)
+    {
+        if (!validGray(src)) return {};
+        Image downSrc;
+        downSrc.width = src.width / 2;
+        downSrc.height = src.height / 2;
+        if (downSrc.width <= 0 || downSrc.height <= 0) return {};
+
+        downSrc.data.resize(static_cast<size_t>(downSrc.width) * static_cast<size_t>(downSrc.height));
+        for (int y = 0; y < downSrc.height; ++y) {
+            for (int x = 0; x < downSrc.width; ++x) {
+                const int sum = src.at(2 * x, 2 * y)
+                    + src.at(2 * x + 1, 2 * y)
+                    + src.at(2 * x, 2 * y + 1)
+                    + src.at(2 * x + 1, 2 * y + 1);
+                downSrc.data[static_cast<size_t>(y) * static_cast<size_t>(downSrc.width) + static_cast<size_t>(x)] =
+                    static_cast<unsigned char>((sum + 2) / 4);
+            }
+        }
+        return downSrc;
+    }
+
+    // [Lead fix] 动态层数图像金字塔（替代原固定 3 层高斯金字塔，支持最大层数与最小边长约束）
+    std::vector<Image> buildPyramid(const Image& src, int maxLevels, int minDim)
+    {
+        if (maxLevels <= 0 || !validGray(src)) return {};
+        std::vector<Image> pyr;
+        pyr.push_back(src);
+        while (static_cast<int>(pyr.size()) < maxLevels) {
+            const Image& prev = pyr.back();
+            if (prev.width / 2 <= 0 || prev.height / 2 <= 0) break;
+            if (prev.width / 2 < minDim || prev.height / 2 < minDim) break;
+            pyr.push_back(downsample2x(prev));
+        }
+        return pyr;
+    }
+
+    // [Lead fix] 3x3 高斯平滑后的 Sobel 梯度幅值图（边界填 0）
+    Image computeGradMag(const Image& src)
+    {
+        if (!validGray(src)) return {};
+        const int w = src.width;
+        const int h = src.height;
+        Image out;
+        out.width = w;
+        out.height = h;
+        out.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+        if (w < 3 || h < 3) return out;
+
+        std::vector<unsigned char> smooth(src.data.begin(),
+            src.data.begin() + static_cast<size_t>(w) * static_cast<size_t>(h));
+        for (int y = 1; y < h - 1; ++y) {
+            const unsigned char* r0 = &src.data[static_cast<size_t>(y - 1) * static_cast<size_t>(w)];
+            const unsigned char* r1 = &src.data[static_cast<size_t>(y) * static_cast<size_t>(w)];
+            const unsigned char* r2 = &src.data[static_cast<size_t>(y + 1) * static_cast<size_t>(w)];
+            unsigned char* dst = &smooth[static_cast<size_t>(y) * static_cast<size_t>(w)];
+            for (int x = 1; x < w - 1; ++x) {
+                const int s = r0[x - 1] + 2 * r0[x] + r0[x + 1]
+                            + 2 * r1[x - 1] + 4 * r1[x] + 2 * r1[x + 1]
+                            + r2[x - 1] + 2 * r2[x] + r2[x + 1];
+                dst[x] = static_cast<unsigned char>((s + 8) >> 4);
+            }
+        }
+        for (int y = 1; y < h - 1; ++y) {
+            const unsigned char* r0 = &smooth[static_cast<size_t>(y - 1) * static_cast<size_t>(w)];
+            const unsigned char* r1 = &smooth[static_cast<size_t>(y) * static_cast<size_t>(w)];
+            const unsigned char* r2 = &smooth[static_cast<size_t>(y + 1) * static_cast<size_t>(w)];
+            unsigned char* dst = &out.data[static_cast<size_t>(y) * static_cast<size_t>(w)];
+            for (int x = 1; x < w - 1; ++x) {
+                const int gx = -r0[x - 1] + r0[x + 1] - 2 * r1[x - 1] + 2 * r1[x + 1] - r2[x - 1] + r2[x + 1];
+                const int gy = -r0[x - 1] - 2 * r0[x] - r0[x + 1] + r2[x - 1] + 2 * r2[x] + r2[x + 1];
+                dst[x] = static_cast<unsigned char>(std::min(255, (std::abs(gx) + std::abs(gy)) / 4));
+            }
+        }
+        return out;
+    }
+
+    // [Lead fix] 暗光自适应 Gamma 提亮（64 点稀疏亮度均值 < darkMeanThresh 时才触发 gammaLUT，正常光照零开销零改动）
+    Image enhanceLowLight(const Image& src, unsigned char darkMeanThresh, double gamma)
+    {
+        if (!validGray(src)) return src;
+        int sum = 0;
+        for (int j = 0; j < 8; ++j) {
+            const int y = std::clamp((j * src.height) / 8 + src.height / 16, 0, src.height - 1);
+            for (int i = 0; i < 8; ++i) {
+                const int x = std::clamp((i * src.width) / 8 + src.width / 16, 0, src.width - 1);
+                sum += static_cast<int>(src.at(x, y));
+            }
+        }
+        if ((sum / 64) >= static_cast<int>(darkMeanThresh)) {
+            return src;
+        }
+        return gammaLUT(src, gamma);
     }
 }  // namespace tt

@@ -1,6 +1,7 @@
 #include "IntegralImage.h"
+// [Lead fix] 归位至 Image 模块，统一到 tt:: 命名空间
 
-namespace tt::detect {
+namespace tt {
 /* 积分图 */
 void IntegralImage::build(const tt::Image& img) {
     if (img.width <= 0 || img.height <= 0 ||
@@ -42,4 +43,4 @@ int64_t IntegralImage::rectSqSum(int x, int y, int w, int h) const {
     return sqSumAt(x + w, y + h) - sqSumAt(x, y + h) - sqSumAt(x + w, y) + sqSumAt(x, y);
 }
 
-} // namespace tt::detect
+} // namespace tt

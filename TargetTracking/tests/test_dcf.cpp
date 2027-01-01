@@ -1,8 +1,7 @@
 #include "Core/inc/Types.h"
-#include "Detect/inc/DcfCore.h"
-#include "Detect/inc/Fft2d.h"
-#include "Detect/inc/ImageOps.h"
 #include "Image/inc/Image.h"
+#include "Track/inc/DcfCore.h"
+#include "Track/inc/Fft2d.h"
 
 #include <algorithm>
 #include <chrono>
@@ -498,7 +497,7 @@ tt::Image matToDs2Gray(const cv::Mat& bgr) {
         const unsigned char* row = gray.ptr<unsigned char>(y);
         std::copy(row, row + gray.cols, full.data.begin() + static_cast<size_t>(y) * gray.cols);
     }
-    return tt::detect::downsample2x(full);
+    return tt::downsample2x(full);
 }
 
 // 查找 720p 测试视频（优先 testuse/test2.mp4，回退 testuse/test.mp4）

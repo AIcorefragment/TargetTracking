@@ -649,10 +649,8 @@ public:
         lastReacquireFrame_ = frameIdx;
     }
 
-    void clearPartColor() { partColor_.clear(); }
     bool hasPartColor() const { return partColor_.active(); }
     bool isPartColorArmed() const { return partColor_.armed(); }
-    float partColorBgContrast() const { return partColor_.learnedContrast(); }
 
     // 仅与不可变锚点 T0 / T0_flip 比对深度遮挡可见部件（杜绝动态原型自漂移）
     float evalDeepPart(const HeliosIntegral& integral, float cx, float cy, float w, float h) const {

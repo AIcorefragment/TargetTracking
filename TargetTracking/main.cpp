@@ -28,6 +28,7 @@
 #include"Pipeline.h"
 #include"StubTracker.h"
 #include"NccDetector.h"
+#include"Image.h"
 #include"ScreenView.h"
 
 // [Lead fix] 移除 using namespace，统一显式使用 std:: 与 tt:: 限定名
@@ -56,39 +57,6 @@ static tt::Image matToImage(const cv::Mat& bgr) {
 		}
 	}
 	return img;
-}
-
-// [Lead fix] 盒式均值降采样（显式使用 tt::Image）
-static tt::Image downsample(const tt::Image& s, int f) {
-	if (f <= 1) return s;
-	tt::Image d;
-	d.width = s.width / f;
-	d.height = s.height / f;
-	d.data.resize(static_cast<size_t>(d.width) * static_cast<size_t>(d.height));
-	for (int y = 0; y < d.height; ++y) {
-		for (int x = 0; x < d.width; ++x) {
-			int sum = 0;
-			for (int j = 0; j < f; ++j) {
-				for (int i = 0; i < f; ++i) {
-					sum += s.at(x * f + i, y * f + j);
-				}
-			}
-			d.data[static_cast<size_t>(y) * d.width + x] = static_cast<unsigned char>(sum / (f * f));
-		}
-	}
-	return d;
-}
-
-// [Lead fix] 按视频宽度自适应计算降采样倍率（1280->2, 1920->3, 2560->4），并保护小模板最短边 >= 16
-static int computeAdaptiveDs(int frameW, int templW, int templH) {
-	const int safeW = (frameW > 0) ? frameW : 1280;
-	int ds = std::clamp(static_cast<int>(std::lround(safeW / 640.0)), 1, 6);
-	if (std::min(templW, templH) >= 16) {
-		while (ds > 1 && std::min(templW / ds, templH / ds) < 16) {
-			--ds;
-		}
-	}
-	return ds;
 }
 
 constexpr bool kEnableTracker = true;	// 临时开关：false=纯检测，true=检测+跟踪
@@ -315,11 +283,9 @@ static void pushFrameToView(WorkerState& state, ScreenView* view, const cv::Mat&
 
 	const QImage qimg = matToQImage(*dispPtr);
 	const double boxScale = static_cast<double>(state.ds) * dispScale;
-	const QRect box(
-		static_cast<int>(std::lround(r.rect.x * boxScale)),
-		static_cast<int>(std::lround(r.rect.y * boxScale)),
-		static_cast<int>(std::lround(r.rect.w * boxScale)),
-		static_cast<int>(std::lround(r.rect.h * boxScale)));
+	// [Lead fix] 复用 Image 模块 tt::scaleRect 完成工作图坐标到显示坐标换算
+	const tt::Rect dispRect = tt::scaleRect(r.rect, boxScale);
+	const QRect box(dispRect.x, dispRect.y, dispRect.w, dispRect.h);
 	const int st = static_cast<int>(r.state);
 	const double score = state.loggedDetector.lastTopScore;
 
@@ -360,7 +326,8 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 		return;
 	}
 
-	tt::Image small = downsample(matToImage(frame), state.ds);
+	// [Lead fix] 复用 Image 模块盒式降采样与整帧暗光自适应 Gamma 预处理（仅整帧极暗夜景 meanL<42 触发，正常光照零改动）
+	tt::Image small = tt::enhanceLowLight(tt::downsampleBox(matToImage(frame), state.ds), 42, 1.5);
 	// [Lead fix] 若输入为 3 通道彩色帧，同步提供降采样 BGR 给 Staple 有界软色度重排
 	cv::Mat smallBgr;
 	if (frame.channels() == 3 && small.width > 0 && small.height > 0) {
@@ -389,6 +356,7 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 	state.detector.clearColorFrame();
 
 	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const tt::Rect origRect = tt::scaleRect(r.rect, static_cast<double>(state.ds));
 	qDebug().noquote() << QString("frame=%1 mode=%2 state=%3 score=%4 cand=%5 search=%6x%7 box=(%8,%9,%10x%11) time=%12ms")
 		.arg(state.frameIdx)
 		.arg(kEnableTracker ? "track" : "detect")
@@ -396,7 +364,7 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 		.arg(state.loggedDetector.lastTopScore, 0, 'f', 3)
 		.arg(state.loggedDetector.lastCandCount)
 		.arg(state.loggedDetector.lastRegion.w).arg(state.loggedDetector.lastRegion.h)
-		.arg(r.rect.x * state.ds).arg(r.rect.y * state.ds).arg(r.rect.w * state.ds).arg(r.rect.h * state.ds)
+		.arg(origRect.x).arg(origRect.y).arg(origRect.w).arg(origRect.h)
 		.arg(ms, 0, 'f', 1);
 	++state.frameIdx;
 
@@ -528,13 +496,13 @@ int main(int argc, char* argv[]) {
 
 		state.videoW = static_cast<int>(state.cap.get(cv::CAP_PROP_FRAME_WIDTH));
 		state.videoH = static_cast<int>(state.cap.get(cv::CAP_PROP_FRAME_HEIGHT));
-		state.ds = computeAdaptiveDs(state.videoW, state.templateMat.cols, state.templateMat.rows);
+		state.ds = tt::computeAdaptiveDs(state.videoW, state.templateMat.cols, state.templateMat.rows);
 		qDebug().noquote() << QString("[Init] video=%1x%2 template=%3x%4 ds=%5")
 			.arg(state.videoW).arg(state.videoH).arg(state.templateMat.cols).arg(state.templateMat.rows).arg(state.ds);
 
-		// 重置检测器、DCF 内核、模板与彩色软色度参考
+		// 重置检测器、DCF 内核、模板与彩色软色度参考（不对局部裁切模板做暗光提亮，避免深色物体模板失真）
 		state.detector.resetDcf();
-		const tt::Image templSmall = downsample(matToImage(state.templateMat), state.ds);
+		const tt::Image templSmall = tt::downsampleBox(matToImage(state.templateMat), state.ds);
 		state.detector.setTemplate(templSmall);
 		if (state.templateMat.channels() == 3 && templSmall.width > 0 && templSmall.height > 0) {
 			cv::Mat templSmallBgr;

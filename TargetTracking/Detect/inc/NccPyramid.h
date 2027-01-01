@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Types.h"
-#include "ImageOps.h"
+#include "Image.h"
 #include "Nms.h"
 
 #include <algorithm>
@@ -90,13 +90,13 @@ inline double computeCenterAnchorCorr(const tt::Image& a, const tt::Image& b) {
     const int ch = a.height - 2 * dy;
     const bool useCore = (cw >= 4 && ch >= 4);
 
-    tt::Image coreA = useCore ? tt::detect::cropImage(a, { dx, dy, cw, ch }) : a;
-    tt::Image coreB = useCore ? tt::detect::cropImage(b, { dx, dy, cw, ch }) : b;
+    tt::Image coreA = useCore ? tt::crop(a, { dx, dy, cw, ch }) : a;
+    tt::Image coreB = useCore ? tt::crop(b, { dx, dy, cw, ch }) : b;
 
     const double acGray = znccPatch(coreA, coreB, nullptr);
     bool gradValid = false;
-    const double acGrad = znccPatch(tt::detect::computeGradMag(coreA),
-                                    tt::detect::computeGradMag(coreB), &gradValid);
+    const double acGrad = znccPatch(tt::computeGradMag(coreA),
+                                    tt::computeGradMag(coreB), &gradValid);
     return gradValid ? std::max(acGray, acGrad) : acGray;
 }
 

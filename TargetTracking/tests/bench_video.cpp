@@ -1,6 +1,7 @@
 #include "App/inc/Pipeline.h"
 #include "Core/inc/Types.h"
 #include "Detect/inc/NccDetector.h"
+#include "Image/inc/Image.h"
 #include "Track/inc/StubTracker.h"
 
 #include <algorithm>
@@ -165,41 +166,6 @@ tt::Image matToGrayImage(const cv::Mat& src) {
         }
     }
     return img;
-}
-
-// 盒式均值降采样（与 main.cpp 的 downsample 保持一致）
-tt::Image downsampleImage(const tt::Image& src, int factor) {
-    if (factor <= 1) return src;
-    tt::Image dst;
-    dst.width = src.width / factor;
-    dst.height = src.height / factor;
-    dst.data.resize(static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height));
-
-    const int area = factor * factor;
-    for (int y = 0; y < dst.height; ++y) {
-        for (int x = 0; x < dst.width; ++x) {
-            int sum = 0;
-            for (int j = 0; j < factor; ++j) {
-                for (int i = 0; i < factor; ++i) {
-                    sum += src.at(x * factor + i, y * factor + j);
-                }
-            }
-            dst.data[static_cast<size_t>(y) * dst.width + x] = static_cast<unsigned char>(sum / area);
-        }
-    }
-    return dst;
-}
-
-// 按视频分辨率自适应计算降采样倍率，并保护小目标模板短边不低于 16px
-int computeAdaptiveDs(int frameW, int templW, int templH) {
-    int safeW = (frameW > 0) ? frameW : 1280;
-    int ds = std::clamp(static_cast<int>(std::lround(safeW / 640.0)), 1, 6);
-    if (std::min(templW, templH) >= 16) {
-        while (ds > 1 && std::min(templW / ds, templH / ds) < 16) {
-            --ds;
-        }
-    }
-    return ds;
 }
 
 // 解析命令行参数，校验缺少值或非法参数
@@ -368,18 +334,13 @@ double computeRectIoU(const tt::Rect& a, const tt::Rect& b) {
 // 打印 --diag 素材几何信息与全图金字塔实际原图覆盖范围（含低尺度 0.35/0.42 与高尺度 1.65/1.85）
 void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float initGyRatio) {
     NccDetector::Config dcfg;
-    const bool useExtraLow = (std::min(templDs.width, templDs.height) >= 36);
-    std::vector<double> scales;
-    if (useExtraLow) { scales.push_back(0.35); scales.push_back(0.42); }
-    for (double s = dcfg.minScale; s <= dcfg.maxScale + 1e-6; s += dcfg.coarseScaleStep) {
-        scales.push_back(s);
-    }
-    scales.push_back(1.65);
-    scales.push_back(1.85);
+    static constexpr double kStage1Scales[13] = {
+        0.35, 0.42, 0.50, 0.58, 0.67, 0.77, 0.88, 1.00, 1.14, 1.30, 1.48, 1.66, 1.85
+    };
     const int workFrameW = (cfg.ds > 0) ? (cfg.videoW / cfg.ds) : cfg.videoW;
     const int workFrameH = (cfg.ds > 0) ? (cfg.videoH / cfg.ds) : cfg.videoH;
     int minW = 0, minH = 0, maxW = 0, maxH = 0;
-    for (double s : scales) {
+    for (double s : kStage1Scales) {
         int sw = static_cast<int>(std::lround(templDs.width * s));
         int sh = static_cast<int>(std::lround(templDs.height * s));
         if (std::min(sw, sh) < dcfg.minTemplateDim) continue;
@@ -398,8 +359,7 @@ void printDiagGeometry(const BenchConfig& cfg, const tt::Image& templDs, float i
               << " | initGyRatio=" << std::setprecision(3) << initGyRatio << "\n"
               << "pyramid_cover_orig=" << minW * cfg.ds << "x" << minH * cfg.ds
               << " .. " << maxW * cfg.ds << "x" << maxH * cfg.ds
-              << " (scales " << (useExtraLow ? "0.35/0.42+" : "")
-              << "0.50..1.50+1.65/1.85, minDim=" << dcfg.minTemplateDim << ")\n";
+              << " (scales 0.35..1.85, minDim=" << dcfg.minTemplateDim << ")\n";
 }
 
 // 打印关键帧 Top-5 候选分项表及非重叠主次峰差值
@@ -492,7 +452,7 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
     cv::Mat frame, colorSmall;
 
     while ((cfg.maxFrames <= 0 || st.totalFrames < cfg.maxFrames) && cap.read(frame)) {
-        tt::Image small = downsampleImage(matToGrayImage(frame), cfg.ds);
+        tt::Image small = tt::enhanceLowLight(tt::downsampleBox(matToGrayImage(frame), cfg.ds), 42, 1.5);
         if (!colorTempl.empty() && frame.channels() == 3 && small.width > 0 && small.height > 0) {
             if (frame.cols == small.width && frame.rows == small.height) {
                 colorSmall = frame;
@@ -513,7 +473,7 @@ BenchStats runBenchmark(const BenchConfig& cfg, cv::VideoCapture& cap, const tt:
         detector.clearColorFrame();
 
         bool isFull = (logged.lastRegion.w == small.width && logged.lastRegion.h == small.height);
-        tt::Rect origBox{r.rect.x * cfg.ds, r.rect.y * cfg.ds, r.rect.w * cfg.ds, r.rect.h * cfg.ds};
+        tt::Rect origBox = tt::scaleRect(r.rect, static_cast<double>(cfg.ds));
         recordFrameState(r.state, isFull, ms, r.rect, origBox, st, prevState, inInitAccept, curAcceptStreak);
         recordLateFrame(st.totalFrames, r.state, logged.lastTopScore, origBox, st, inLateSeg);
         recordAllSegmentsAndAnomalies(st.totalFrames, r.state, logged.lastTopScore, r.rect, origBox, st, anomalyTrk);
@@ -673,9 +633,9 @@ int main(int argc, char* argv[]) {
     cfg.templW = ref.cols;
     cfg.templH = ref.rows;
     cfg.dsAuto = (cfg.ds <= 0);
-    cfg.ds = cfg.dsAuto ? computeAdaptiveDs(cfg.videoW, cfg.templW, cfg.templH) : cfg.ds;
+    cfg.ds = cfg.dsAuto ? tt::computeAdaptiveDs(cfg.videoW, cfg.templW, cfg.templH) : cfg.ds;
 
-    tt::Image templ = downsampleImage(matToGrayImage(ref), cfg.ds);
+    tt::Image templ = tt::downsampleBox(matToGrayImage(ref), cfg.ds);
     cv::Mat colorTempl;
     if (ref.channels() == 3 && templ.width > 0 && templ.height > 0) {
         if (ref.cols == templ.width && ref.rows == templ.height) {

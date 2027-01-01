@@ -43,19 +43,15 @@ namespace tt {
     bool loadBMP(const char* path, ColorImage& out);
     bool saveBMP(const char* path, const Image& src);
 
-    // 结构件
-    struct Pyramid {
-        Image L[3];                  // L0 原图, L1 = 1/2, L2 = 1/4
-    };
-    Pyramid buildPyramid(const Image& src);
-
-    struct IntegralImage {
-        int width = 0, height = 0;        // 原图尺寸
-        std::vector<int64_t> sum;         // (width+1)*(height+1)
-    };
-    IntegralImage makeIntegral(const Image& src);
-    int64_t rectSum(const IntegralImage& ii, const Rect& r);
-
     //可选
     Image gammaLUT(const Image& src, double gamma);
+
+    // [Lead fix] 从 Detect/main/bench_video 归位统一的通用基础图像与几何算子（择优替代重复实现）
+    Rect clampRect(const Rect& r, int imgW, int imgH);
+    Image downsampleBox(const Image& src, int factor);
+    int computeAdaptiveDs(int frameW, int templW, int templH);
+    Image downsample2x(const Image& src);
+    std::vector<Image> buildPyramid(const Image& src, int maxLevels, int minDim);
+    Image computeGradMag(const Image& src);
+    Image enhanceLowLight(const Image& src, unsigned char darkMeanThresh = 42, double gamma = 1.5);
 }  // namespace tt

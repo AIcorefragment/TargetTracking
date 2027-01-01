@@ -1,4 +1,5 @@
 #pragma once
+// [Lead fix] 归位至 Track 模块：纯手写 Radix-2 1D/2D FFT（供 DcfCore 频域跟踪使用）
 
 #include <vector>
 

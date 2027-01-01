@@ -4,7 +4,8 @@
 #include <cstdint>
 #include <vector>
 
-namespace tt::detect {
+// [Lead fix] 归位至 Image 模块，统一到 tt:: 命名空间并保留一次和与平方和查询
+namespace tt {
 
     class IntegralImage {
     public:
@@ -33,4 +34,4 @@ namespace tt::detect {
         std::vector<int64_t> sqSum_;
     };
 
-} // namespace tt::detect
+} // namespace tt

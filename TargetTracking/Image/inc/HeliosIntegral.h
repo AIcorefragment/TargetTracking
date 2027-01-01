@@ -1,4 +1,5 @@
 #pragma once
+// [Lead fix] 归位至 Image 模块：轻量 O(1) 三通道对手色与灰世界积分图
 
 #include "Types.h"
 

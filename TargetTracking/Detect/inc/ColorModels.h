@@ -241,7 +241,6 @@ struct PartColorModel {
     bool active() const { return updates >= 3; }
     // 稳态特化武装：至少 20 次高置信更新（对应 >=25 帧稳态锁）且前景-外环反差达标（自动屏蔽黑灰低对比目标）
     bool armed() const { return updates >= 20 && bgContrast >= 0.055f; }
-    float learnedContrast() const { return bgContrast; }
 
     static bool extractParts(const HeliosIntegral& ii, float cx, float cy, float w, float h,
                              float outC1[3], float outC2[3], float outL[3]) {

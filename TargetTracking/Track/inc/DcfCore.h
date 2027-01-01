@@ -1,4 +1,5 @@
 #pragma once
+// [Lead fix] 归位至 Track 模块：频域 DCF 平移滤波与 1D DSST 尺度跟踪内核
 
 #include "Fft2d.h"
 #include "Types.h"

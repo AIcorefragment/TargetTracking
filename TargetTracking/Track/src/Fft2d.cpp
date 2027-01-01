@@ -1,4 +1,5 @@
 #include "Fft2d.h"
+// [Lead fix] 归位至 Track 模块：纯手写 Radix-2 FFT 与小尺寸旋转因子 LUT 实现
 
 #include <algorithm>
 #include <cmath>

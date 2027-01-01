@@ -1,6 +1,6 @@
 #include "Core/inc/Types.h"
-#include "Detect/inc/ImageOps.h"
-#include "Detect/inc/IntegralImage.h"
+#include "Image/inc/Image.h"
+#include "Image/inc/IntegralImage.h"
 #include "Detect/inc/NccDetector.h"
 #include "Detect/inc/Nms.h"
 
@@ -153,7 +153,7 @@ Image generateRichTextureImage(int w, int h, uint32_t seed) {
     return img;
 }
 
-Image resizeBilinear(const Image& src, int dstW, int dstH) {
+Image resizeBilinearTest(const Image& src, int dstW, int dstH) {
     Image dst;
     dst.width = dstW;
     dst.height = dstH;
@@ -304,7 +304,7 @@ bool testIntegralImage() {
     const Image img = generateRichTextureImage(kW, kH, 1337u);
 
     auto t0 = Clock::now();
-    tt::detect::IntegralImage ii;
+    tt::IntegralImage ii;
     ii.build(img);
 
     // Sub-rectangles covering interior, single-pixel, full image, and all four edges
@@ -478,7 +478,7 @@ bool testPyramid() {
                               static_cast<unsigned char>(173),
                               static_cast<unsigned char>(255)}) {
         Image solid = makeSolidImage(64, 48, val);
-        Image ds = tt::detect::downsample2x(solid);
+        Image ds = tt::downsample2x(solid);
         bool ok = (ds.width == 32 && ds.height == 24 && ds.data.size() == 32u * 24u);
         if (ok) {
             for (unsigned char px : ds.data) {
@@ -494,7 +494,7 @@ bool testPyramid() {
     // 2. Odd dimensions (101x73) -> 50x36 without out-of-bounds access or drift
     {
         Image oddSolid = makeSolidImage(101, 73, 91);
-        Image dsSolid = tt::detect::downsample2x(oddSolid);
+        Image dsSolid = tt::downsample2x(oddSolid);
         bool okSolid = (dsSolid.width == 50 && dsSolid.height == 36 &&
                         dsSolid.data.size() == 50u * 36u);
         if (okSolid) {
@@ -508,7 +508,7 @@ bool testPyramid() {
         check(okSolid);
 
         Image oddTex = generateRichTextureImage(101, 73, 4242u);
-        Image dsTex = tt::detect::downsample2x(oddTex);
+        Image dsTex = tt::downsample2x(oddTex);
         check(dsTex.width == 50 && dsTex.height == 36 && dsTex.data.size() == 50u * 36u);
     }
 
@@ -516,7 +516,7 @@ bool testPyramid() {
     {
         // 3a. Full 3 levels: 200x120 -> 100x60 -> 50x30 (minDim=16)
         Image imgA = generateRichTextureImage(200, 120, 777u);
-        auto pyrA = tt::detect::buildPyramid(imgA, 3, 16);
+        auto pyrA = tt::buildPyramid(imgA, 3, 16);
         check(pyrA.size() == 3);
         if (pyrA.size() == 3) {
             check(pyrA[0].width == 200 && pyrA[0].height == 120);
@@ -526,7 +526,7 @@ bool testPyramid() {
 
         // 3b. minDim stops at 2 levels: 120x80 -> 60x40 (next 30x20 has min=20 < 30)
         Image imgB = generateRichTextureImage(120, 80, 778u);
-        auto pyrB = tt::detect::buildPyramid(imgB, 3, 30);
+        auto pyrB = tt::buildPyramid(imgB, 3, 30);
         check(pyrB.size() == 2);
         if (pyrB.size() == 2) {
             check(pyrB[0].width == 120 && pyrB[0].height == 80);
@@ -535,7 +535,7 @@ bool testPyramid() {
 
         // 3c. minDim stops at 1 level: 100x64 (next 50x32 has min=32 < 40)
         Image imgC = generateRichTextureImage(100, 64, 779u);
-        auto pyrC = tt::detect::buildPyramid(imgC, 3, 40);
+        auto pyrC = tt::buildPyramid(imgC, 3, 40);
         check(pyrC.size() == 1);
         if (pyrC.size() == 1) {
             check(pyrC[0].width == 100 && pyrC[0].height == 64);
@@ -545,25 +545,25 @@ bool testPyramid() {
     // 4. Invalid / empty inputs must return empty without crashing
     {
         Image emptyImg;
-        Image dsEmpty = tt::detect::downsample2x(emptyImg);
+        Image dsEmpty = tt::downsample2x(emptyImg);
         check(dsEmpty.width == 0 && dsEmpty.height == 0 && dsEmpty.data.empty());
-        auto pyrEmpty = tt::detect::buildPyramid(emptyImg, 3, 16);
+        auto pyrEmpty = tt::buildPyramid(emptyImg, 3, 16);
         check(pyrEmpty.empty());
 
         Image tinyImg = makeSolidImage(1, 1, 100);
-        Image dsTiny = tt::detect::downsample2x(tinyImg);
+        Image dsTiny = tt::downsample2x(tinyImg);
         check(dsTiny.width == 0 && dsTiny.height == 0 && dsTiny.data.empty());
 
         Image badData;
         badData.width = 20;
         badData.height = 20;
-        Image dsBad = tt::detect::downsample2x(badData);
+        Image dsBad = tt::downsample2x(badData);
         check(dsBad.width == 0 && dsBad.height == 0 && dsBad.data.empty());
-        auto pyrBad = tt::detect::buildPyramid(badData, 3, 16);
+        auto pyrBad = tt::buildPyramid(badData, 3, 16);
         check(pyrBad.empty());
 
         Image validImg = makeSolidImage(64, 64, 128);
-        auto pyrZeroLevels = tt::detect::buildPyramid(validImg, 0, 16);
+        auto pyrZeroLevels = tt::buildPyramid(validImg, 0, 16);
         check(pyrZeroLevels.empty());
     }
 
@@ -718,10 +718,10 @@ bool testSmallVehicle(const Image& baseFrame) {
         int sw = static_cast<int>(std::lround(car.width * s));
         int sh = static_cast<int>(std::lround(car.height * s));
         if (s < 1.0) {
-            usedTempl = resizeBilinear(car, sw, sh);
+            usedTempl = resizeBilinearTest(car, sw, sh);
             pasteImage(scene, car, gt.x, gt.y);
         } else {
-            Image target = (s == 1.0) ? car : resizeBilinear(car, sw, sh);
+            Image target = (s == 1.0) ? car : resizeBilinearTest(car, sw, sh);
             gt = Rect{baseGt.x, baseGt.y, target.width, target.height};
             pasteImage(scene, target, gt.x, gt.y);
         }
@@ -905,7 +905,7 @@ int main() {
     // T4 (MultiScale): template upscaled 1.5x (150x300), search 100x200 target in 1280x720
     // -------------------------------------------------------------------------
     {
-        Image scaledTempl = resizeBilinear(templ, 150, 300);
+        Image scaledTempl = resizeBilinearTest(templ, 150, 300);
         NccDetector det;
         det.setTemplate(scaledTempl);
         Rect searchRegion{gtRect.x - 100, gtRect.y - 100, 300, 400};

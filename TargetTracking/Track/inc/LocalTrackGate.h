@@ -1,4 +1,5 @@
 #pragma once
+// [Lead fix] 归位至 Track 模块：局部跟踪多模态准入与在线学习门控策略
 
 #include "TargetVerifier.h"
 

@@ -15,14 +15,7 @@ public:
     struct Config {
         double scoreThreshold = 0.45;
         double nmsIoU = 0.4;
-        double minScale = 0.50;
-        double maxScale = 1.50;
-        double coarseScaleStep = 0.05;
-        double fineScaleStep = 0.01;
         int minTemplateDim = 16;
-        int maxPyramidLevels = 3;
-        int topKCoarse = 10;
-        int refineRadius = 3;
     };
 
     struct DiagCand {
@@ -45,9 +38,8 @@ public:
     void setColorFrame(const unsigned char* bgr, int width, int height, int stride = 0);
     void clearColorFrame();
     std::vector<tt::BBox> detect(const tt::Image& frame, const tt::Rect& searchRegion) override;
-    bool updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha = 0.15, double beta = 0.05, bool saveSnapshot = false);
+    bool updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha = 0.15, double beta = 0.05);
     void resetToInitTemplate();
-    bool useLastGoodTemplate();
     void syncTrackState(const tt::Image& frame, const tt::Rect& box, int state);
     void resetDcf();
     int duplicateSkipCount() const { return dupSkipCount_; }
@@ -71,7 +63,6 @@ private:
     Config cfg_;
     tt::Image rawTempl_;
     tt::Image initTempl_;
-    tt::Image lastGoodTempl_;
     int hogW_ = 32;
     int hogH_ = 64;
     std::vector<float> initHog_;

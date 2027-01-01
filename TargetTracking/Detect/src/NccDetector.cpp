@@ -1,7 +1,7 @@
 #include "NccDetector.h"
 #include "LocalTrackGate.h"
 #include "NccPyramid.h"
-#include "ImageOps.h"
+#include "HogFeature.h"
 #include "Image.h"
 #include "Nms.h"
 
@@ -276,7 +276,6 @@ static tt::Rect computeFlatMarginTrim(const tt::Image& templ) {
 void NccDetector::setTemplate(const tt::Image& templ) {
     initTempl_ = {};
     rawTempl_ = {};
-    lastGoodTempl_ = {};
     initHog_.clear();
     rawHog_.clear();
     dupSkipCount_ = 0;
@@ -440,7 +439,7 @@ void NccDetector::resetDcf() {
 // 64 点轻量帧指纹：跟踪态取当前跟踪框 ROI 内 32 点 + 全图 32 点，LOST 态取全图 64 点
 std::array<unsigned char, 64> NccDetector::sampleFrameSig64(const tt::Image& frame, const tt::Rect& roi) {
     std::array<unsigned char, 64> sig{};
-    const tt::Rect box = tt::detect::clampRect(roi, frame.width, frame.height);
+    const tt::Rect box = tt::clampRect(roi, frame.width, frame.height);
     if (box.w > 0 && box.h > 0) {
         const int rw = (box.w >= box.h) ? 8 : 4;
         const int rh = 32 / rw;
@@ -505,7 +504,7 @@ void NccDetector::syncTrackState(const tt::Image& frame, const tt::Rect& box, in
     if (!dcfActive_) {
         lostFullFrames_ = 0;
         stableTrackFrames_ = 0;
-        const tt::Rect clamped = tt::detect::clampRect(box, frame.width, frame.height);
+        const tt::Rect clamped = tt::clampRect(box, frame.width, frame.height);
         if (clamped.w <= 0 || clamped.h <= 0) return;
 
         if (dcf_.init(frame, clamped)) {
@@ -729,7 +728,7 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         return {};
     }
 
-    const tt::Rect clipped = tt::detect::clampRect(dcfOut.box, frame.width, frame.height);
+    const tt::Rect clipped = tt::clampRect(dcfOut.box, frame.width, frame.height);
     const bool centerOob = (dcfOut.cx < 0.0f || dcfOut.cx >= static_cast<float>(frame.width) ||
                             dcfOut.cy < 0.0f || dcfOut.cy >= static_cast<float>(frame.height));
     const bool clippedSmall = (static_cast<double>(clipped.w) < dcfOut.box.w * 0.60 ||
@@ -1068,18 +1067,7 @@ void NccDetector::resetToInitTemplate() {
     hasScalePrior_ = false;
 }
 
-bool NccDetector::useLastGoodTemplate() {
-    if (lastGoodTempl_.width <= 0 || lastGoodTempl_.height <= 0 ||
-        lastGoodTempl_.data.size() < static_cast<size_t>(lastGoodTempl_.width) * static_cast<size_t>(lastGoodTempl_.height)) {
-        return false;
-    }
-    rawTempl_ = lastGoodTempl_;
-    rawHog_ = tt::detect::computeHogDescriptor(rawTempl_, hogW_, hogH_);
-    heliosVerifier_.setWorkingTemplate(rawTempl_);
-    return heliosVerifier_.initialized();
-}
-
-bool NccDetector::updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha, double beta, bool saveSnapshot) {
+bool NccDetector::updateTemplate(const tt::Image& frame, const tt::Rect& box, double alpha, double beta) {
     if (rawTempl_.width <= 0 || rawTempl_.height <= 0 || rawTempl_.data.size() < static_cast<size_t>(rawTempl_.width) * rawTempl_.height ||
         initTempl_.width <= 0 || initTempl_.height <= 0 || initTempl_.data.size() < static_cast<size_t>(initTempl_.width) * initTempl_.height ||
         frame.width <= 0 || frame.height <= 0 || frame.data.size() < static_cast<size_t>(frame.width) * frame.height ||
@@ -1101,7 +1089,7 @@ bool NccDetector::updateTemplate(const tt::Image& frame, const tt::Rect& box, do
 
     const size_t total = static_cast<size_t>(rawTempl_.width) * static_cast<size_t>(rawTempl_.height);
     double wCurr = 1.0 - alpha - beta;
-    tt::Image patch = tt::detect::cropImage(frame, box);
+    tt::Image patch = tt::crop(frame, box);
     if (patch.width < cfg_.minTemplateDim || patch.height < cfg_.minTemplateDim) return false;
 
     tt::Image resized = (patch.width != rawTempl_.width || patch.height != rawTempl_.height)
@@ -1128,11 +1116,7 @@ bool NccDetector::updateTemplate(const tt::Image& frame, const tt::Rect& box, do
     }
     rawHog_ = tt::detect::computeHogDescriptor(rawTempl_, hogW_, hogH_);
     heliosVerifier_.setWorkingTemplate(rawTempl_);
-    const bool ok = heliosVerifier_.initialized();
-    if (ok && saveSnapshot) {
-        lastGoodTempl_ = rawTempl_;
-    }
-    return ok;
+    return heliosVerifier_.initialized();
 }
 
 // 记录全图诊断 Top-5 真实分项（填入 HeliosVerifier 真实 chromaSim，仅无彩色时为 -1.0f）
@@ -1144,7 +1128,7 @@ void NccDetector::recordFullScanDiag(const tt::Image& frame,
     lastFullScanDiag_.reserve(limit);
     for (size_t i = 0; i < limit; ++i) {
         const auto& c = stage2[i];
-        tt::Image tight = tt::detect::cropImage(frame, c.rect);
+        tt::Image tight = tt::crop(frame, c.rect);
         DiagCand dc;
         dc.box = tt::BBox{ c.rect, c.finalScore };
         dc.grayNcc = c.ev.patchZncc;
@@ -2111,7 +2095,7 @@ std::vector<tt::BBox> NccDetector::detect(const tt::Image& frame, const tt::Rect
         return {};
     }
 
-    const tt::Rect region = tt::detect::clampRect(searchRegion, frame.width, frame.height);
+    const tt::Rect region = tt::clampRect(searchRegion, frame.width, frame.height);
     if (region.w <= 0 || region.h <= 0) return {};
 
     const bool isFullFrame = (region.x == 0 && region.y == 0 &&

@@ -1,4 +1,5 @@
 #include "DcfCore.h"
+// [Lead fix] 归位至 Track 模块：频域 DCF 与 DSST 实现
 
 #include <algorithm>
 #include <cmath>

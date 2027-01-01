@@ -21,29 +21,34 @@
   <ItemGroup>
     <ClInclude Include="App\inc\Pipeline.h" />
     <ClInclude Include="Core\inc\Types.h" />
-    <ClInclude Include="Detect\inc\DcfCore.h" />
+    <ClInclude Include="Detect\inc\ColorModels.h" />
     <ClInclude Include="Detect\inc\Detector.h" />
-    <ClInclude Include="Detect\inc\Fft2d.h" />
-    <ClInclude Include="Detect\inc\ImageOps.h" />
-    <ClInclude Include="Detect\inc\IntegralImage.h" />
+    <ClInclude Include="Detect\inc\HogFeature.h" />
     <ClInclude Include="Detect\inc\NccDetector.h" />
+    <ClInclude Include="Detect\inc\NccPyramid.h" />
     <ClInclude Include="Detect\inc\Nms.h" />
+    <ClInclude Include="Detect\inc\TargetVerifier.h" />
     <QtMoc Include="Screen\inc\ScreenView.h" />
+    <ClInclude Include="Image\inc\HeliosIntegral.h" />
     <ClInclude Include="Image\inc\Image.h" />
+    <ClInclude Include="Image\inc\IntegralImage.h" />
+    <ClInclude Include="Track\inc\DcfCore.h" />
+    <ClInclude Include="Track\inc\Fft2d.h" />
+    <ClInclude Include="Track\inc\LocalTrackGate.h" />
     <ClInclude Include="Track\inc\StubTracker.h" />
     <ClInclude Include="Track\inc\Tracker.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="App\src\Pipeline.cpp" />
-    <ClCompile Include="Detect\src\DcfCore.cpp" />
-    <ClCompile Include="Detect\src\Fft2d.cpp" />
-    <ClCompile Include="Detect\src\ImageOps.cpp" />
-    <ClCompile Include="Detect\src\IntegralImage.cpp" />
+    <ClCompile Include="Detect\src\HogFeature.cpp" />
     <ClCompile Include="Detect\src\NccDetector.cpp" />
     <ClCompile Include="Detect\src\Nms.cpp" />
     <ClCompile Include="Image\src\Image.cpp" />
+    <ClCompile Include="Image\src\IntegralImage.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Screen\src\ScreenView.cpp" />
+    <ClCompile Include="Track\src\DcfCore.cpp" />
+    <ClCompile Include="Track\src\Fft2d.cpp" />
     <ClCompile Include="Track\src\StubTracker.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">

@@ -39,13 +39,13 @@ BENCH_SOURCES = [
     "TargetTracking/tests/bench_video.cpp",
     "TargetTracking/App/src/Pipeline.cpp",
     "TargetTracking/Track/src/StubTracker.cpp",
-    "TargetTracking/Detect/src/Fft2d.cpp",
-    "TargetTracking/Detect/src/DcfCore.cpp",
-    "TargetTracking/Detect/src/ImageOps.cpp",
-    "TargetTracking/Detect/src/IntegralImage.cpp",
+    "TargetTracking/Track/src/Fft2d.cpp",
+    "TargetTracking/Track/src/DcfCore.cpp",
+    "TargetTracking/Detect/src/HogFeature.cpp",
     "TargetTracking/Detect/src/NccDetector.cpp",
     "TargetTracking/Detect/src/Nms.cpp",
     "TargetTracking/Image/src/Image.cpp",
+    "TargetTracking/Image/src/IntegralImage.cpp",
 ]
 BENCH_INCS = [
     "TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc",
@@ -259,12 +259,11 @@ def build_phase1(repo: Path) -> tuple[bool, list[str], Path]:
     """编译链接 Phase 1 test_dcf.exe。"""
     sources = [
         "TargetTracking/tests/test_dcf.cpp",
-        "TargetTracking/Detect/src/Fft2d.cpp",
-        "TargetTracking/Detect/src/DcfCore.cpp",
-        "TargetTracking/Detect/src/ImageOps.cpp",
+        "TargetTracking/Track/src/Fft2d.cpp",
+        "TargetTracking/Track/src/DcfCore.cpp",
         "TargetTracking/Image/src/Image.cpp",
     ]
-    incs = ["TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc", r"TargetTracking\Detect\inc"]
+    incs = ["TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc", r"TargetTracking\Track\inc"]
     return run_msvc_build(repo, repo / "out" / "build" / "test_dcf", "test_dcf.exe", sources, incs, True)
 
 
@@ -328,15 +327,15 @@ def run_test_detect_gate(repo: Path) -> tuple[bool, list[str]]:
     """编译运行 test_detect.exe，校验 12/12 PASS 及 T5a<=6ms、T5b<=50ms。"""
     sources = [
         "TargetTracking/tests/test_detect.cpp",
-        "TargetTracking/Detect/src/Fft2d.cpp",
-        "TargetTracking/Detect/src/DcfCore.cpp",
-        "TargetTracking/Detect/src/ImageOps.cpp",
-        "TargetTracking/Detect/src/IntegralImage.cpp",
+        "TargetTracking/Track/src/Fft2d.cpp",
+        "TargetTracking/Track/src/DcfCore.cpp",
+        "TargetTracking/Detect/src/HogFeature.cpp",
         "TargetTracking/Detect/src/NccDetector.cpp",
         "TargetTracking/Detect/src/Nms.cpp",
         "TargetTracking/Image/src/Image.cpp",
+        "TargetTracking/Image/src/IntegralImage.cpp",
     ]
-    incs = ["TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc", r"TargetTracking\Detect\inc"]
+    incs = ["TargetTracking", r"TargetTracking\Core\inc", r"TargetTracking\Image\inc", r"TargetTracking\Detect\inc", r"TargetTracking\Track\inc"]
     ok, msgs, exe = run_msvc_build(repo, repo / "out" / "build" / "test_detect", "test_detect.exe", sources, incs, False)
     if not ok:
         return False, msgs
