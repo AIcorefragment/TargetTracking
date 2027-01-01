@@ -65,6 +65,7 @@ void DcfCore::reset() {
     lastUpdated_ = false;
     pendingLearn_ = false;
     pendingOldCx_ = pendingOldCy_ = 0.0f;
+    pendingOldW_ = pendingOldH_ = 0.0f;
     pendingPeak_ = pendingApce_ = 0.0f;
     histPeak_ = histApce_ = 0.0f;
     histCount_ = 0;
@@ -92,6 +93,17 @@ Rect DcfCore::makeCurrentBox() const {
 }
 
 // 返回最近一次跟踪状态快照
+void DcfCore::correctBox(float cx, float cy, float w, float h) {
+    if (!initialized_ ||
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h)) {
+        return;
+    }
+    cx_ = cx;
+    cy_ = cy;
+    w_ = std::max(12.0f, w);
+    h_ = std::max(12.0f, h);
+}
+
 DcfOutput DcfCore::state() const {
     DcfOutput out;
     out.valid = initialized_;
@@ -269,6 +281,12 @@ void DcfCore::detectTranslation(const Image& frame, float& outEvalCx, float& out
     const float pad = cfg_.padding * std::sqrt(w_ * h_);
     const float roiW = w_ + pad;
     const float roiH = h_ + pad;
+    if (roiW <= 1e-4f || roiH <= 1e-4f) {
+        outEvalCx = cx_;
+        outEvalCy = cy_;
+        outDx = outDy = outPeak = outApce = 0.0f;
+        return;
+    }
 
     const float predDx = std::clamp(0.75f * vx_, -0.5f * roiW, 0.5f * roiW);
     const float predDy = std::clamp(0.75f * vy_, -0.5f * roiH, 0.5f * roiH);
@@ -323,7 +341,7 @@ void DcfCore::applyTranslationLearn(bool firstFrame) {
 
     const float eta = firstFrame ? 1.0f : cfg_.interpFactor;
     const float keep = 1.0f - eta;
-    std::vector<float> curB(gridN, 0.0f);
+    curBBuf_.assign(gridN, 0.0f);
     fftBuf_.resize(gridN);
 
     for (int c = 0; c < kChannels; ++c) {
@@ -335,11 +353,11 @@ void DcfCore::applyTranslationLearn(bool firstFrame) {
             fft::Complex newA = yf_[i] * fft::conj(fftBuf_[i]);
             aCh[i].re = keep * aCh[i].re + eta * newA.re;
             aCh[i].im = keep * aCh[i].im + eta * newA.im;
-            curB[i] += fft::normSq(fftBuf_[i]);
+            curBBuf_[i] += fft::normSq(fftBuf_[i]);
         }
     }
     for (size_t i = 0; i < gridN; ++i) {
-        modelB_[i] = keep * modelB_[i] + eta * curB[i];
+        modelB_[i] = keep * modelB_[i] + eta * curBBuf_[i];
     }
 }
 
@@ -387,7 +405,7 @@ void DcfCore::extractScaleFeatures(const Image& frame) {
 
         float pMean = 0.0f;
         for (float v : scalePatchBuf_) pMean += v;
-        pMean /= static_cast<float>(scalePatchBuf_.size());
+        pMean /= static_cast<float>(std::max<size_t>(1, scalePatchBuf_.size()));
         const float hWin = scaleHann_[s];
 
         int dim = 0;
@@ -427,30 +445,30 @@ float DcfCore::detectScale(const Image& frame) {
     if (scaleA_.empty() || scaleB_.empty()) return 1.0f;
     extractScaleFeatures(frame);
 
-    std::vector<fft::Complex> resp(static_cast<size_t>(numScales_), fft::Complex{});
+    scaleRespBuf_.assign(static_cast<size_t>(numScales_), fft::Complex{});
     scaleFftBuf_.resize(static_cast<size_t>(numScales_));
     for (int f = 0; f < scaleFeatDim_; ++f) {
         const float* row = &scaleFeatBuf_[static_cast<size_t>(f) * numScales_];
         for (int s = 0; s < numScales_; ++s) scaleFftBuf_[s] = { row[s], 0.0f };
         fft::fft1d(scaleFftBuf_, false);
         const fft::Complex* aRow = &scaleA_[static_cast<size_t>(f) * numScales_];
-        for (int s = 0; s < numScales_; ++s) resp[s] = resp[s] + (aRow[s] * scaleFftBuf_[s]);
+        for (int s = 0; s < numScales_; ++s) scaleRespBuf_[s] = scaleRespBuf_[s] + (aRow[s] * scaleFftBuf_[s]);
     }
     for (int s = 0; s < numScales_; ++s) {
         const float invDen = 1.0f / (scaleB_[s] + cfg_.lambda);
-        resp[s].re *= invDen;
-        resp[s].im *= invDen;
+        scaleRespBuf_[s].re *= invDen;
+        scaleRespBuf_[s].im *= invDen;
     }
-    fft::fft1d(resp, true);
+    fft::fft1d(scaleRespBuf_, true);
 
     int maxS = 0;
-    float bestR = resp[0].re;
+    float bestR = scaleRespBuf_[0].re;
     for (int s = 1; s < numScales_; ++s) {
-        if (resp[s].re > bestR) { bestR = resp[s].re; maxS = s; }
+        if (scaleRespBuf_[s].re > bestR) { bestR = scaleRespBuf_[s].re; maxS = s; }
     }
     const int halfS = numScales_ / 2;
     float deltaS = (maxS <= halfS) ? static_cast<float>(maxS) : static_cast<float>(maxS - numScales_);
-    deltaS += subpixelOffset(resp[(maxS - 1 + numScales_) % numScales_].re, bestR, resp[(maxS + 1) % numScales_].re);
+    deltaS += subpixelOffset(scaleRespBuf_[(maxS - 1 + numScales_) % numScales_].re, bestR, scaleRespBuf_[(maxS + 1) % numScales_].re);
     return std::clamp(std::pow(cfg_.scaleFactor, deltaS), 0.92f, 1.08f);
 }
 
@@ -463,7 +481,7 @@ void DcfCore::applyScaleLearn(bool firstFrame) {
 
     const float eta = firstFrame ? 1.0f : cfg_.scaleLr;
     const float keep = 1.0f - eta;
-    std::vector<float> curB(static_cast<size_t>(numScales_), 0.0f);
+    scaleCurBBuf_.assign(static_cast<size_t>(numScales_), 0.0f);
     scaleFftBuf_.resize(static_cast<size_t>(numScales_));
 
     for (int f = 0; f < scaleFeatDim_; ++f) {
@@ -475,11 +493,11 @@ void DcfCore::applyScaleLearn(bool firstFrame) {
             fft::Complex newA = scaleYf_[s] * fft::conj(scaleFftBuf_[s]);
             aRow[s].re = keep * aRow[s].re + eta * newA.re;
             aRow[s].im = keep * aRow[s].im + eta * newA.im;
-            curB[s] += fft::normSq(scaleFftBuf_[s]);
+            scaleCurBBuf_[s] += fft::normSq(scaleFftBuf_[s]);
         }
     }
     for (int s = 0; s < numScales_; ++s) {
-        scaleB_[s] = keep * scaleB_[s] + eta * curB[s];
+        scaleB_[s] = keep * scaleB_[s] + eta * scaleCurBBuf_[s];
     }
 }
 
@@ -526,15 +544,21 @@ DcfOutput DcfCore::detect(const Image& frame) {
     DcfOutput out;
     if (!initialized_ || !isValidFrame(frame)) return out;
 
-    // 若上一帧外部验身拒绝学习，则先衰减速度避免残留惯性
+    // 若上一帧外部验身拒绝学习，则衰减速度并回退未提交的尺度漂移
     if (pendingLearn_) {
         vx_ *= 0.5f;
         vy_ *= 0.5f;
+        if (pendingOldW_ >= 12.0f && pendingOldH_ >= 12.0f) {
+            w_ = pendingOldW_;
+            h_ = pendingOldH_;
+        }
         pendingLearn_ = false;
     }
 
     const float oldCx = cx_;
     const float oldCy = cy_;
+    const float oldW = w_;
+    const float oldH = h_;
     float evalCx = cx_, evalCy = cy_, dx = 0.0f, dy = 0.0f, peak = 0.0f, apce = 0.0f;
     detectTranslation(frame, evalCx, evalCy, dx, dy, peak, apce);
     cx_ = std::clamp(evalCx + dx, 0.0f, static_cast<float>(frame.width - 1));
@@ -558,6 +582,8 @@ DcfOutput DcfCore::detect(const Image& frame) {
         }
         pendingOldCx_ = oldCx;
         pendingOldCy_ = oldCy;
+        pendingOldW_ = oldW;
+        pendingOldH_ = oldH;
         pendingPeak_ = peak;
         pendingApce_ = apce;
         pendingLearn_ = true;

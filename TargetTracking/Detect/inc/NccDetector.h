@@ -3,45 +3,12 @@
 #include "Types.h"
 #include "Detector.h"
 #include "DcfCore.h"
-#include "IntegralImage.h"
+#include "HeliosIntegral.h"
+#include "TargetVerifier.h"
 
 #include <array>
 #include <cstdint>
 #include <vector>
-
-namespace tt {
-namespace detail {
-
-struct PreparedTemplate {
-    tt::Image templ;
-    int width = 0;
-    int height = 0;
-    int64_t sum = 0;
-    int64_t sqSum = 0;
-    double devSq = 0.0;
-    double scale = 1.0;
-};
-
-struct CoarseScaleEntry {
-    double scale = 1.0;
-    std::vector<PreparedTemplate> levels;
-    PreparedTemplate topGrad;
-};
-
-struct Candidate {
-    tt::BBox box;
-    size_t scaleIdx = 0;
-    bool fromGrad = false;
-    bool fromPart = false;
-};
-
-struct Prototype {
-    tt::Image templ;
-    std::vector<float> hog;
-};
-
-} // namespace detail
-} // namespace tt
 
 class NccDetector : public IDetector {
 public:
@@ -89,17 +56,19 @@ public:
     float initGyRatio() const;
 
 private:
-    using PreparedTemplate = tt::detail::PreparedTemplate;
-    using CoarseScaleEntry = tt::detail::CoarseScaleEntry;
-    using Candidate = tt::detail::Candidate;
-    using Prototype = tt::detail::Prototype;
+    struct HeliosStage2Cand {
+        tt::Rect rect{};
+        float cx = 0.0f;
+        float cy = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        tt::detail::HeliosVerifier::EvalResult ev{};
+        bool colorSpecCand = false;
+        double finalScore = 0.0;
+    };
 
     Config cfg_;
-    tt::Image rawTempl_;    /* 原始参考图 */
-    tt::Image rawGrad_;
-    bool rawGradValid_ = false;
-    int pyramidLevels_ = 1;
-    std::vector<CoarseScaleEntry> coarseScales_;
+    tt::Image rawTempl_;
     tt::Image initTempl_;
     tt::Image lastGoodTempl_;
     int hogW_ = 32;
@@ -107,42 +76,69 @@ private:
     std::vector<float> initHog_;
     std::vector<float> rawHog_;
 
-    // Phase 2 双引擎（DCF/DSST 局部高速跟踪 + LCT 验身 + 多视角原型库）
+    // Helios-V12 核心（已验证 7/7 DcfCore + 灰世界积分图 + Core 4 双轨全图与局部多视图验证）
     tt::DcfCore dcf_;
+    tt::HeliosIntegral heliosInt_;
+    tt::detail::HeliosVerifier heliosVerifier_;
     bool dcfActive_ = false;
-    int dcfStep_ = 0;
-    int freezeStreak_ = 0;
-    int verifyFailStreak_ = 0;
-    double lastVerifyHog_ = 1.0;
-    double lastVerifyNcc_ = 1.0;
+    float apceMean_ = 0.0f;
+    int frameIdx_ = 0;
+    int partialOccStreak_ = 0;
     tt::Rect lastDcfBox_{};
     double lastDcfScore_ = 0.0;
-    bool lastDcfUpdated_ = false;
     std::array<unsigned char, 64> prevSig_{};
     bool hasPrevSig_ = false;
-    bool lastFrameDup_ = false;
-    std::vector<Prototype> prototypes_;
-    size_t protoNextSlot_ = 1;
-    size_t latestProtoSlot_ = 0;
-    int lostScanCount_ = 0;
-    bool usingInitCoarse_ = true;
+
+    // 全图 Track-Before-Detect (TBD) 时序一致性状态（跨唯一帧确认遮挡目标、过滤单帧噪点）
+    bool tbdValid_ = false;
+    tt::Rect tbdRect_{};
+    float tbdStartCx_ = 0.0f;
+    float tbdStartCy_ = 0.0f;
+    int tbdHits_ = 0;
+    int tbdMisses_ = 0;
+    std::array<unsigned char, 64> tbdFrameSig_{};
+    bool hasTbdSig_ = false;
+
+    // 短期丢帧分阶段尺度先验（仅在连续稳态跟踪 >=10 帧后激活，丢帧 >20 帧或复位即退回全尺度）
+    float lastGoodScale_ = 1.0f;
+    float lastLockH_ = 0.0f;
+    tt::Rect templCropRect_{};
+    int rawInputTemplW_ = 0;
+    int rawInputTemplH_ = 0;
+    int stableTrackFrames_ = 0;
+    int lostFullFrames_ = 0;
+    bool vehicleLikeTempl_ = false;
+    bool hasScalePrior_ = false;
+
+    // 当前帧非拥有 BGR 侧信道视图（1 通道灰度输入时为空指针，自动关闭色彩分支）
+    const unsigned char* colorFramePtr_ = nullptr;
+    int colorFrameW_ = 0;
+    int colorFrameH_ = 0;
+    int colorFrameStride_ = 0;
+
     int dupSkipCount_ = 0;
-    int fullGradGate_ = 0;
     bool diagEnabled_ = false;
     float initGyRatio_ = 0.0f;
     mutable std::vector<DiagCand> lastFullScanDiag_;
 
-    mutable tt::detect::IntegralImage integral_;
-    mutable tt::detect::IntegralImage gradIntegral_;
-    mutable std::vector<double> scoresBuf_;
+    // 全图搜索热路径可复用工作缓冲（避免逐帧堆分配/扩容）
+    std::vector<tt::BBox> fusedPoolBuf_;
+    std::vector<tt::BBox> structPoolBuf_;
+    std::vector<HeliosStage2Cand> stage2Buf_;
+    std::vector<HeliosStage2Cand> dedupBuf_;
+    std::vector<HeliosStage2Cand> sortedDedupBuf_;
+    std::vector<double> baseScoresBuf_;
+    std::vector<float> t0AnchorsBuf_;
+    std::vector<unsigned char> structEscapesBuf_;
+    std::vector<double> marginsBuf_;
+    std::vector<size_t> orderBuf_;
+    std::vector<double> sortedMarginsBuf_;
 
-    void recordFullScanDiag(const tt::Image& baseImg, const tt::Rect& region,
-                            int frameW, int frameH,
-                            const std::vector<tt::BBox>& diagRanked,
-                            const std::vector<Candidate>& coarseCands) const;
+    void recordFullScanDiag(const tt::Image& frame,
+                            const std::vector<HeliosStage2Cand>& stage2,
+                            const std::vector<tt::BBox>& finalOut) const;
     static std::array<unsigned char, 64> sampleFrameSig64(const tt::Image& frame, const tt::Rect& roi);
     bool isDuplicateFrame(const tt::Image& frame, const tt::Rect& roi);
-    void maybeRotateLostCoarseTemplate();
     std::vector<tt::BBox> detectWithDcf(const tt::Image& frame);
-    void rebuildScalesFromRaw();
+    std::vector<tt::BBox> detectFullFrameHelios(const tt::Image& frame, const tt::Rect& region, bool isFullFrame);
 };

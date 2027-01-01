@@ -40,6 +40,7 @@ public:
     void reset();
     bool initialized() const { return initialized_; }
     DcfOutput state() const;
+    void correctBox(float cx, float cy, float w, float h);
 
 private:
     static constexpr int kChannels = 18;
@@ -54,6 +55,7 @@ private:
     bool lastUpdated_ = false;
     bool pendingLearn_ = false;
     float pendingOldCx_ = 0.0f, pendingOldCy_ = 0.0f;
+    float pendingOldW_ = 0.0f, pendingOldH_ = 0.0f;
     float pendingPeak_ = 0.0f, pendingApce_ = 0.0f;
 
     int gridW_ = 16, gridH_ = 32;
@@ -81,9 +83,12 @@ private:
     std::vector<float> featBuf_;
     std::vector<fft::Complex> fftBuf_;
     std::vector<fft::Complex> respBuf_;
+    std::vector<float> curBBuf_;
     std::vector<float> scalePatchBuf_;
     std::vector<float> scaleFeatBuf_;
     std::vector<fft::Complex> scaleFftBuf_;
+    std::vector<fft::Complex> scaleRespBuf_;
+    std::vector<float> scaleCurBBuf_;
 
     void extractPatch(const Image& frame, float cx, float cy, float roiW, float roiH,
                       int outW, int outH, std::vector<float>& out) const;
