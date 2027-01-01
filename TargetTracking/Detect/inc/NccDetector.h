@@ -64,6 +64,7 @@ private:
         float h = 0.0f;
         tt::detail::HeliosVerifier::EvalResult ev{};
         bool colorSpecCand = false;
+        bool sideReentryCand = false;
         double finalScore = 0.0;
     };
 

@@ -47,6 +47,17 @@ struct ColorSpecReacqCfg {
     float minEffStruct = 0.28f;
     float minPhi2d = 0.24f;
     float minT0Anchor = 0.14f;
+
+    // 90° 侧身重入强结构联合门（仅非车辆行人通道 + 干净 sideSnap_ + TBD >= 3 帧）
+    float sideStrongMinStruct = 0.45f;
+    float sideStrongMinPartCol = 0.80f;
+    float sideStrongMinBand = 0.70f;
+    float sideStrongMinContrast = 0.10f;
+    float sideStrongMinCScore = 0.72f;
+    float sideStrongMinZ0 = 0.46f;
+    float sideStrongMinT0Anchor = 0.16f;
+    float sideStrongMinPhi2d = 0.24f;
+    int sideStrongMinTbdHits = 3;
 };
 
 struct ChannelProfile {
@@ -678,7 +689,10 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         heliosVerifier_.maybeAddPrototype(
             heliosInt_, bestCx, bestCy, useW, useH, bestEv,
             apceHealthy, dcfOut.peakVal, frameIdx_, vehicleLikeTempl_);
-        if (partColArmed && (gate.colorSpecHold || gate.colorTurnHold) &&
+        // 防自污染铁律：sideSnap_ 仅允许在由 T0 锚点建立的连续稳态跟踪期 (stableTrackFrames_ >= 10) 写入，
+        // 严禁在仅靠 colorSpecHold / 侧身重捕接管后覆写 sideSnap_（且不触碰车辆通道）
+        if (!vehicleLikeTempl_ && stableTrackFrames_ >= 10 &&
+            partColArmed && (gate.colorSpecHold || gate.colorTurnHold) &&
             apceHealthy && dcfOut.peakVal >= 0.38f && partColContrast >= 0.075f) {
             float strictMinB = 0.0f;
             const float strictPc = heliosVerifier_.evalPartColorStrict(heliosInt_, bestCx, bestCy, useW, useH, &strictMinB);
@@ -1226,15 +1240,17 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
         float candPartContrast = 0.0f;
         float candSideSnap = 0.0f;
         bool colorSpecCand = false;
+        bool sideReentryCand = false;
         if (isFullFrame && dedup[i].ev.useColor && heliosVerifier_.isPartColorArmed() &&
             heliosVerifier_.templateChromaConf() >= kColorSpecReacqCfg.minChromaConf) {
             candPartCol = heliosVerifier_.evalPartColorStrict(heliosInt_, dedup[i].cx, dedup[i].cy, dedup[i].w, dedup[i].h, &candMinBand);
             candPartContrast = heliosVerifier_.evalPartColorContrast(heliosInt_, dedup[i].cx, dedup[i].cy, dedup[i].w, dedup[i].h);
+            const float effSideGateZ0 = vehicleLikeTempl_ ? kColorSpecReacqCfg.sideGateZ0 : kColorSpecReacqCfg.sideStrongMinZ0;
             const bool colorGatePass = (candPartCol >= kColorSpecReacqCfg.sideGatePartCol) &&
                                        (candMinBand >= kColorSpecReacqCfg.sideGateMinBand) &&
                                        (candPartContrast >= kColorSpecReacqCfg.sideGateContrast) &&
                                        (dedup[i].ev.cScore >= kColorSpecReacqCfg.sideGateCScore) &&
-                                       (dedup[i].ev.z0 >= kColorSpecReacqCfg.sideGateZ0) &&
+                                       (dedup[i].ev.z0 >= effSideGateZ0) &&
                                        (dedup[i].ev.phi2d >= kColorSpecReacqCfg.sideGatePhi2d) &&
                                        (t0Anchor >= kColorSpecReacqCfg.sideGateT0Anchor);
             if (colorGatePass && heliosVerifier_.hasSideSnap()) {
@@ -1249,10 +1265,21 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
                             (effStruct >= kColorSpecReacqCfg.minEffStruct) &&
                             (dedup[i].ev.phi2d >= kColorSpecReacqCfg.minPhi2d) &&
                             (t0Anchor >= kColorSpecReacqCfg.minT0Anchor);
+            sideReentryCand = !vehicleLikeTempl_ && heliosVerifier_.hasSideSnap() &&
+                              (candSideSnap >= kColorSpecReacqCfg.sideStrongMinStruct) &&
+                              (candPartCol >= kColorSpecReacqCfg.sideStrongMinPartCol) &&
+                              (candMinBand >= kColorSpecReacqCfg.sideStrongMinBand) &&
+                              (candPartContrast >= kColorSpecReacqCfg.sideStrongMinContrast) &&
+                              (dedup[i].ev.cScore >= kColorSpecReacqCfg.sideStrongMinCScore) &&
+                              (dedup[i].ev.z0 >= kColorSpecReacqCfg.sideStrongMinZ0) &&
+                              (t0Anchor >= kColorSpecReacqCfg.sideStrongMinT0Anchor) &&
+                              (dedup[i].ev.phi2d >= kColorSpecReacqCfg.sideStrongMinPhi2d);
         }
         dedup[i].colorSpecCand = colorSpecCand;
+        dedup[i].sideReentryCand = sideReentryCand;
+        const bool anyColorSpecCand = colorSpecCand || sideReentryCand;
         if (isFullFrame) {
-            if ((!colorSpecCand && t0Anchor < 0.26f) || dedup[i].ev.phi2d < 0.18f) {
+            if ((!anyColorSpecCand && t0Anchor < 0.26f) || dedup[i].ev.phi2d < 0.18f) {
                 baseSc *= 0.65;
             }
             // 结构未达高置信逃生舱且颜色明显冲突时压制误锁；高置信多线索结构不被颜色一票否决
@@ -1264,7 +1291,7 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
                     baseSc *= prof.chromaticZ0Penalty;
                 }
             }
-            if (!colorSpecCand && coarseSilhouetteOnly) {
+            if (!anyColorSpecCand && coarseSilhouetteOnly) {
                 baseSc *= prof.coarseSilPenalty;
             }
             const float relScale = std::min(
@@ -1280,7 +1307,7 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
                 baseSc *= prof.smallScalePenalty;
             }
         }
-        if (colorSpecCand) {
+        if (anyColorSpecCand) {
             const float sideGain = (candSideSnap > dedup[i].ev.structS)
                 ? std::clamp(0.45f * (candSideSnap - dedup[i].ev.structS), 0.0f, 0.10f)
                 : 0.0f;
@@ -1393,13 +1420,17 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
         const float netDisp = tbdValid_
             ? std::hypot(top.cx - tbdStartCx_, top.cy - tbdStartCy_)
             : 0.0f;
-        // 直接复用 Stage-2 已缓存的 colorSpecCand（等价于严格 3 段颜色 + 侧身快照闸门），消除重复提特征开销
+        // 直接复用 Stage-2 已缓存的 colorSpecCand / sideReentryCand，消除重复提特征开销
         const bool colorSpecReacqOk = top.colorSpecCand &&
             (top.finalScore >= 0.48 && top.finalScore < 0.72) &&
             (tbdHits_ >= 2) && (netDisp >= 3.0f) && (topMargin >= 0.12);
+        const bool sideReentryReacqOk = top.sideReentryCand &&
+            (top.finalScore >= 0.48 && top.finalScore < 0.72) &&
+            (tbdHits_ >= kColorSpecReacqCfg.sideStrongMinTbdHits) && (netDisp >= 3.0f) && (topMargin >= 0.12);
         if (top.finalScore >= 0.60 && top.finalScore < 0.72) {
-            // 边界候选需跨帧连续 + 显著区分度 + 非纯镜像伪匹配 (s0 >= 0.35，或稳态颜色特化重捕确认)
-            const bool confirmed = (tbdHits_ >= 2 && topMargin >= 0.12 && (top.ev.s0 >= 0.35f || colorSpecReacqOk));
+            // 边界候选需跨帧连续 + 显著区分度 + 非纯镜像伪匹配 (s0 >= 0.35，或稳态颜色/侧身强结构重捕确认)
+            const bool confirmed = (tbdHits_ >= 2 && topMargin >= 0.12 &&
+                                    (top.ev.s0 >= 0.35f || colorSpecReacqOk || sideReentryReacqOk));
             if (!confirmed) {
                 top.finalScore = std::min(top.finalScore, 0.55);
             }
@@ -1418,7 +1449,7 @@ std::vector<tt::BBox> NccDetector::detectFullFrameHelios(const tt::Image& frame,
                  ((top.ev.patchHog >= prof.tbdOccMinHog) &&
                   (top.ev.phi2d >= prof.tbdOccMinPhi2d) &&
                   (!top.ev.useColor || (top.ev.z0 >= prof.tbdOccMinZ0 && top.ev.cScore >= prof.tbdOccMinCScore))));
-            if (occludedConfirmed || colorSpecReacqOk) {
+            if (occludedConfirmed || colorSpecReacqOk || sideReentryReacqOk) {
                 top.finalScore = std::max(top.finalScore, 0.62);
             }
         }
