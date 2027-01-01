@@ -15,3 +15,12 @@ Directory.Build.targets
 out/
 TargetTracking/tests/build/
 *.md
+testuse/
+__pycache__/
+*.pyc
+*.zip
+scratch/
+*.mp4
+*.mov
+*.avi
+*.mkv
