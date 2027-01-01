@@ -881,11 +881,7 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     const bool needHsDeepPart = !gate.accepted && !gate.partColGhostBrake &&
         hsEnabled_ && !vehicleLikeTempl_ && !nearEdgeNow &&
         gate.apceHealthy && dcfOut.peakVal >= (hsLockedMode_ ? tt::detail::kLocalGateCfg.hsInitPeakMin : tt::detail::kLocalGateCfg.hsMidPeakMin);
-    const bool sidePhi2dOk = nearEdgeNow
-        ? (bestEv.phi2d >= tt::detail::kLocalGateCfg.sideEdgePhi2dMin &&
-           partColScore >= tt::detail::kLocalGateCfg.sideEdgePartColMin &&
-           partColContrast >= tt::detail::kLocalGateCfg.sideEdgeContrastMin)
-        : (bestEv.phi2d >= tt::detail::kLocalGateCfg.sidePhi2dMin);
+    const bool sidePhi2dOk = tt::detail::isSideSnapPhi2dOk(nearEdgeNow, bestEv.phi2d, partColScore, partColContrast);
     const bool needSideSnap = !gate.accepted && !gate.partColGhostBrake &&
         gateIn.hasSideSnap && useColor && partColArmed &&
         (heliosVerifier_.templateChromaConf() >= tt::detail::kLocalGateCfg.sideChromaConfMin) && gateIn.centerInFrame &&

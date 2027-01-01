@@ -37,6 +37,15 @@ struct LocalGateCfg {
 
 inline constexpr LocalGateCfg kLocalGateCfg{};
 
+// 贴边裁切会人为压低二维去均值残差 phi2d，仅在中心在画面内且 3 段色度/反差更严时放宽 phi2d 阈值
+inline bool isSideSnapPhi2dOk(bool nearEdge, float phi2d, float partColScore, float partColContrast) {
+    return nearEdge
+        ? (phi2d >= kLocalGateCfg.sideEdgePhi2dMin &&
+           partColScore >= kLocalGateCfg.sideEdgePartColMin &&
+           partColContrast >= kLocalGateCfg.sideEdgeContrastMin)
+        : (phi2d >= kLocalGateCfg.sidePhi2dMin);
+}
+
 struct LocalGateInput {
     HeliosVerifier::EvalResult ev{};
     float dcfPeakVal = 0.0f;
@@ -182,12 +191,7 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
         !in.vehicleLikeTempl && !in.nearEdge && out.apceHealthy && (hsInitHold || hsMidHold);
 
     // 只读侧身快照局部保活（仅非车辆高饱和行人、中心在画面内、强 DCF 峰/APCE + 3 段高色度反差 + 干净侧身结构，严禁学习/写入原型与覆写 sideSnap_）
-    // 贴边裁切会人为压低二维去均值残差 phi2d，仅在中心在画面内且 3 段色度/反差更严时放宽 phi2d 阈值
-    const bool sidePhi2dOk = in.nearEdge
-        ? (ev.phi2d >= kLocalGateCfg.sideEdgePhi2dMin &&
-           in.partColScore >= kLocalGateCfg.sideEdgePartColMin &&
-           in.partColContrast >= kLocalGateCfg.sideEdgeContrastMin)
-        : (ev.phi2d >= kLocalGateCfg.sidePhi2dMin);
+    const bool sidePhi2dOk = isSideSnapPhi2dOk(in.nearEdge, ev.phi2d, in.partColScore, in.partColContrast);
     out.sideSnapHold =
         !in.vehicleLikeTempl && useColor && in.hasSideSnap && in.partColArmed &&
         (in.templateChromaConf >= kLocalGateCfg.sideChromaConfMin) && in.centerInFrame &&
