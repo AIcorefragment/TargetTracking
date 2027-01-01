@@ -30,6 +30,9 @@ struct LocalGateCfg {
     float sideCScoreMin = 0.70f;
     float sideZ0Min = 0.44f;
     float sidePhi2dMin = 0.18f;
+    float sideEdgePhi2dMin = 0.10f;
+    float sideEdgePartColMin = 0.88f;
+    float sideEdgeContrastMin = 0.12f;
 };
 
 inline constexpr LocalGateCfg kLocalGateCfg{};
@@ -179,6 +182,12 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
         !in.vehicleLikeTempl && !in.nearEdge && out.apceHealthy && (hsInitHold || hsMidHold);
 
     // 只读侧身快照局部保活（仅非车辆高饱和行人、中心在画面内、强 DCF 峰/APCE + 3 段高色度反差 + 干净侧身结构，严禁学习/写入原型与覆写 sideSnap_）
+    // 贴边裁切会人为压低二维去均值残差 phi2d，仅在中心在画面内且 3 段色度/反差更严时放宽 phi2d 阈值
+    const bool sidePhi2dOk = in.nearEdge
+        ? (ev.phi2d >= kLocalGateCfg.sideEdgePhi2dMin &&
+           in.partColScore >= kLocalGateCfg.sideEdgePartColMin &&
+           in.partColContrast >= kLocalGateCfg.sideEdgeContrastMin)
+        : (ev.phi2d >= kLocalGateCfg.sidePhi2dMin);
     out.sideSnapHold =
         !in.vehicleLikeTempl && useColor && in.hasSideSnap && in.partColArmed &&
         (in.templateChromaConf >= kLocalGateCfg.sideChromaConfMin) && in.centerInFrame &&
@@ -188,7 +197,7 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
         (in.partColScore >= kLocalGateCfg.sidePartColMin) &&
         (in.partColContrast >= kLocalGateCfg.sideContrastMin) &&
         (ev.cScore >= kLocalGateCfg.sideCScoreMin) &&
-        (ev.z0 >= kLocalGateCfg.sideZ0Min) && (ev.phi2d >= kLocalGateCfg.sidePhi2dMin);
+        (ev.z0 >= kLocalGateCfg.sideZ0Min) && sidePhi2dOk;
 
     out.accepted = !out.partColGhostBrake &&
         (out.normalPass || out.strongAppearance || out.partialOccHold ||
