@@ -28,8 +28,14 @@ struct LocalGateInput {
     bool vehicleLikeTempl = false;
     float horizontalPartScore = 0.0f;
     bool hsLockedMode = false;
+    bool hsEnabled = false;
     float hsPartStruct = 0.0f;
+    float hsPartGrad = 0.0f;
+    float hsPartPhi2d = 0.0f;
     float hsPartColor = 0.0f;
+    bool hasSideSnap = false;
+    bool centerInFrame = true;
+    float sideSnapStruct = 0.0f;
 };
 
 struct LocalGateDecision {
@@ -42,6 +48,7 @@ struct LocalGateDecision {
     bool partColOccHold = false;
     bool deepPartOccHold = false;
     bool hsOccHold = false;
+    bool sideSnapHold = false;
     bool partColGhostBrake = false;
     bool pureStructEscape = false;
     bool apceHealthy = false;
@@ -129,20 +136,35 @@ inline LocalGateDecision evaluateLocalTrackGate(const LocalGateInput& in) {
         (in.deepPartScore >= 0.62f) && (out.t0Struct >= 0.14f) &&
         (ev.phi2d >= 0.14f) && (!useColor || ev.cScore >= 0.42f);
 
-    // 头肩兜底重捕过渡保活（仅高瘦行人头肩锁定后使用，直接校验顶部 40% 可见头肩锚点 s0 与色度，严禁学习/写入原型）
-    out.hsOccHold =
-        in.hsLockedMode && !in.vehicleLikeTempl && !in.nearEdge &&
-        out.apceHealthy && (in.dcfPeakVal >= 0.22f) &&
-        (in.hsPartStruct >= 0.52f) &&
+    // 头肩局部遮挡保活（仅非车辆高瘦行人，直接校验不可变 T0 顶部 40% 可见头肩锚点，严禁学习/写入原型）：
+    // 1) 头肩冷启动过渡态 (hsLockedMode) 维持原过渡门限；
+    // 2) 常规中途下半身遮挡 (!hsLockedMode && hsEnabled) 采用收紧后的多线索头肩门限，防空背景漂移
+    const bool hsInitHold =
+        in.hsLockedMode && (in.dcfPeakVal >= 0.22f) && (in.hsPartStruct >= 0.52f) &&
         (!useColor || in.hsPartColor >= 0.32f || in.hsPartStruct >= 0.64f);
+    const bool hsMidHold =
+        !in.hsLockedMode && in.hsEnabled && (in.dcfPeakVal >= 0.26f) &&
+        (in.hsPartStruct >= 0.56f) && (in.hsPartGrad >= 0.45f) && (in.hsPartPhi2d >= 0.35f) &&
+        (!useColor || in.hsPartColor >= 0.42f);
+    out.hsOccHold =
+        !in.vehicleLikeTempl && !in.nearEdge && out.apceHealthy && (hsInitHold || hsMidHold);
+
+    // 只读侧身快照局部保活（仅非车辆高饱和行人、中心在画面内、强 DCF 峰/APCE + 3 段高色度反差 + 干净侧身结构，严禁学习/写入原型与覆写 sideSnap_）
+    out.sideSnapHold =
+        !in.vehicleLikeTempl && useColor && in.hasSideSnap && in.partColArmed &&
+        (in.templateChromaConf >= 0.35f) && in.centerInFrame &&
+        out.apceHealthy && (in.dcfPeakVal >= 0.45f) && (in.dcfApce >= 22.0f) &&
+        (in.sideSnapStruct >= 0.45f) && (in.partColScore >= 0.84f) &&
+        (in.partColContrast >= 0.10f) && (ev.cScore >= 0.70f) &&
+        (ev.z0 >= 0.44f) && (ev.phi2d >= 0.18f);
 
     out.accepted = !out.partColGhostBrake &&
         (out.normalPass || out.strongAppearance || out.partialOccHold ||
          out.colorTurnHold || out.colorSpecHold || out.partColOccHold ||
-         out.deepPartOccHold || out.hsOccHold);
+         out.deepPartOccHold || out.hsOccHold || out.sideSnapHold);
 
     out.occOnlyHold = (out.partialOccHold || out.partColOccHold || out.deepPartOccHold ||
-                       out.colorSpecHold || out.hsOccHold) &&
+                       out.colorSpecHold || out.hsOccHold || out.sideSnapHold) &&
                       !(out.normalPass || out.strongAppearance || out.colorTurnHold);
 
     out.canLearn =

@@ -646,6 +646,11 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     gateIn.partColContrast = partColContrast;
     gateIn.vehicleLikeTempl = vehicleLikeTempl_;
     gateIn.hsLockedMode = hsLockedMode_;
+    gateIn.hsEnabled = hsEnabled_;
+    gateIn.hasSideSnap = !vehicleLikeTempl_ && heliosVerifier_.hasSideSnap();
+    gateIn.centerInFrame =
+        (bestCx >= 0.0f && bestCx < static_cast<float>(frame.width) &&
+         bestCy >= 0.0f && bestCy < static_cast<float>(frame.height));
     // 仅车辆通道且纵向部件分不足时惰性计算横向左/右半区部件分（行人通道零开销且零行为变更）
     if (vehicleLikeTempl_ && bestEv.partScore < 0.56f && bestEv.structS >= 0.34f) {
         gateIn.horizontalPartScore = heliosVerifier_.evalHorizontalHalfPart(heliosInt_, bestCx, bestCy, useW, useH);
@@ -658,20 +663,63 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
         gate.apceHealthy && dcfOut.peakVal >= 0.22f && gate.t0Struct >= 0.14f &&
         bestEv.phi2d >= 0.14f && (!useColor || bestEv.cScore >= 0.42f);
     const bool needHsDeepPart = !gate.accepted && !gate.partColGhostBrake &&
-        hsLockedMode_ && hsEnabled_ && !vehicleLikeTempl_ && !nearEdgeNow &&
-        gate.apceHealthy && dcfOut.peakVal >= 0.22f;
+        hsEnabled_ && !vehicleLikeTempl_ && !nearEdgeNow &&
+        gate.apceHealthy && dcfOut.peakVal >= (hsLockedMode_ ? 0.22f : 0.26f);
+    const bool needSideSnap = !gate.accepted && !gate.partColGhostBrake &&
+        gateIn.hasSideSnap && useColor && partColArmed &&
+        (heliosVerifier_.templateChromaConf() >= 0.35f) && gateIn.centerInFrame &&
+        gate.apceHealthy && (dcfOut.peakVal >= 0.45f) && (dcfOut.apce >= 22.0f) &&
+        (partColScore >= 0.84f) && (partColContrast >= 0.10f) &&
+        (bestEv.cScore >= 0.70f) && (bestEv.z0 >= 0.44f) && (bestEv.phi2d >= 0.18f);
     if (needNormalDeepPart) {
         gateIn.deepPartScore = heliosVerifier_.evalDeepPart(heliosInt_, bestCx, bestCy, useW, useH);
     }
+    if (needSideSnap) {
+        gateIn.sideSnapStruct = heliosVerifier_.evalSideSnapStruct(heliosInt_, bestCx, bestCy, useW, useH);
+    }
+    float hsBestCx = bestCx;
+    float hsBestCy = bestCy;
     if (needHsDeepPart) {
         const float hsH = useH * kHsFallbackCfg.cropRatio;
-        const float hsCy = bestCy - 0.5f * (useH - hsH);
-        const auto hsEv = hsVerifier_.eval(heliosInt_, bestCx, hsCy, useW, hsH, frameIdx_);
+        const float hsOffY = 0.5f * (useH - hsH);
+        auto hsEv = hsVerifier_.eval(heliosInt_, bestCx, bestCy - hsOffY, useW, hsH, frameIdx_);
+        if (!hsLockedMode_) {
+            // 中途下半身遮挡时整框十字精修易被遮挡物拉偏，同时检验未偏移的 DCF 峰并在小步长内对可见头肩微对齐
+            const auto hsDcfEv = hsVerifier_.eval(heliosInt_, dcfOut.cx, dcfOut.cy - hsOffY, useW, hsH, frameIdx_);
+            if (hsDcfEv.s0 > hsEv.s0) {
+                hsEv = hsDcfEv;
+                hsBestCx = dcfOut.cx;
+                hsBestCy = dcfOut.cy;
+            }
+            static constexpr int kDx[4] = { -1, 1, 0, 0 };
+            static constexpr int kDy[4] = { 0, 0, -1, 1 };
+            static constexpr int kHsSteps[2] = { 2, 1 };
+            for (int st : kHsSteps) {
+                const float baseX = hsBestCx;
+                const float baseY = hsBestCy;
+                for (int d = 0; d < 4; ++d) {
+                    const float cx = std::clamp(baseX + static_cast<float>(kDx[d] * st), 0.0f, static_cast<float>(frame.width - 1));
+                    const float cy = std::clamp(baseY + static_cast<float>(kDy[d] * st), 0.0f, static_cast<float>(frame.height - 1));
+                    const auto ev = hsVerifier_.eval(heliosInt_, cx, cy - hsOffY, useW, hsH, frameIdx_);
+                    if (ev.s0 > hsEv.s0) {
+                        hsEv = ev;
+                        hsBestCx = cx;
+                        hsBestCy = cy;
+                    }
+                }
+            }
+        }
         gateIn.hsPartStruct = hsEv.s0;
+        gateIn.hsPartGrad = hsEv.patchGrad;
+        gateIn.hsPartPhi2d = hsEv.phi2d;
         gateIn.hsPartColor = hsEv.cScore;
     }
-    if (needNormalDeepPart || needHsDeepPart) {
+    if (needNormalDeepPart || needHsDeepPart || needSideSnap) {
         gate = tt::detail::evaluateLocalTrackGate(gateIn);
+        if (!hsLockedMode_ && gate.hsOccHold && gate.occOnlyHold) {
+            bestCx = hsBestCx;
+            bestCy = hsBestCy;
+        }
     }
     if (hsLockedMode_ && gate.normalPass && gate.t0Struct >= 0.45f) {
         // 下半身完整显露并高置信匹配整框 T0 时，自动退出头肩过渡态切回常规全图/局部跟踪
@@ -758,6 +806,7 @@ std::vector<tt::BBox> NccDetector::detectWithDcf(const tt::Image& frame) {
     }
     if (!nearEdge && !lockBloatSuspect &&
         !(vehicleLikeTempl_ && gate.occOnlyHold) &&
+        !gate.hsOccHold && !gate.sideSnapHold &&
         !(hsLockedMode_ && !gate.normalPass)) {
         heliosVerifier_.maybeAddPrototype(
             heliosInt_, bestCx, bestCy, useW, useH, bestEv,
