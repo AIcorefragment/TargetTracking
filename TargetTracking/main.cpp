@@ -6,17 +6,22 @@
 #include<QFile>				// [Lead fix] 用于按字节读取含中文/空格路径的模板图片
 #include<QFileDialog>		// [Lead fix] 用于导入视频与模板图文件对话框
 #include<QFileInfo>			// [Lead fix] 用于判断候选资源路径是否存在及提取文件名
+#include<QHBoxLayout>
 #include<QLabel>			// [Lead fix] 用于工具栏模板缩略图与当前素材信息显示
 #include<QMainWindow>
 #include<QMessageBox>		// [Lead fix] 用于解码失败时的友好警告弹窗
 #include<QMetaObject>		// [Lead fix] 用于跨线程 QueuedConnection 推送帧与状态
 #include<QPixmap>			// [Lead fix] 用于渲染模板缩略图预览
+#include<QProgressBar>
 #include<QPushButton>		// [Lead fix] 用于导入视频/导入模板/暂停/重播按钮
+#include<QShortcut>
+#include<QSlider>
 #include<QStatusBar>		// [Lead fix] 用于底部状态栏提示分辨率、DS 与运行状态
 #include<QStringList>		// [Lead fix] 用于解析命令行参数
 #include<QThread>			// [Lead fix] 独立视频解码与算法工作线程
 #include<QTimer>
 #include<QToolBar>			// [Lead fix] 用于顶部交互工具栏布局
+#include<QVBoxLayout>
 #include<algorithm>			// [Lead fix] 用于 std::clamp / std::min / std::max
 #include<atomic>			// [Lead fix] 原子共享 UI 滑块参数、暂停状态与会话代次
 #include<chrono>
@@ -106,6 +111,13 @@ struct WorkerState {
 	int frameIdx = 0;
 	int videoW = 0;
 	int videoH = 0;
+	int totalFrames = 0;
+	double videoFps = 25.0;
+	cv::VideoWriter writer;
+	QString exportPath;
+	QString tempExportPath;
+	bool recording = false;
+	bool recordRequested = false;
 	QString videoPath;
 	QString templatePath;
 	cv::Mat templateMat;
@@ -303,7 +315,8 @@ static void pushFrameToView(WorkerState& state, ScreenView* view, const cv::Mat&
 
 // [Lead fix] 工作线程单帧处理：解码、降采样、彩色软色度同步、检测/跟踪与跨线程推送渲染
 static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* workerTimer,
-	QPushButton* btnPause, QStatusBar* statusBar) {
+	QPushButton* btnPause, QStatusBar* statusBar,
+	QLabel* curPreview, QProgressBar* progress, QLabel* timeLabel) {
 	if (QThread::currentThread()->isInterruptionRequested()) return;
 	if (state.paused.load(std::memory_order_relaxed)) return;
 
@@ -313,14 +326,27 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 	cv::Mat frame;
 	if (!state.cap.read(frame) || frame.empty()) {
 		workerTimer->stop();
-		// [Lead fix] 视频播放到达末尾时通知主线程更新状态提示
+
+		bool exportDone = false, exportFailed = false;
+		if (state.recording) {
+			state.writer.release();
+			state.recording = false;
+			QFile::remove(state.exportPath);
+			exportDone = QFile::copy(state.tempExportPath, state.exportPath);
+			QFile::remove(state.tempExportPath);
+			exportFailed = !exportDone;
+		}
+		const QString donePath = state.exportPath;
+
 		QMetaObject::invokeMethod(
 			view,
-			[gen, &state, btnPause, statusBar]() {
+			[gen, &state, btnPause, statusBar, exportDone, exportFailed, donePath]() {
 				if (gen != state.sessionGen.load(std::memory_order_acquire)) return;
 				btnPause->setText("暂停");
 				btnPause->setEnabled(false);
-				statusBar->showMessage("播放完成，可点击“重播”或导入新素材");
+				if (exportDone)        statusBar->showMessage("导出完成：" + donePath);
+				else if (exportFailed) statusBar->showMessage("导出失败");
+				else                   statusBar->showMessage("播放完成，可点击“重播”或导入新素材");
 			},
 			Qt::QueuedConnection);
 		return;
@@ -368,51 +394,220 @@ static void processOneFrame(WorkerState& state, ScreenView* view, QTimer* worker
 		.arg(ms, 0, 'f', 1);
 	++state.frameIdx;
 
+	if (state.totalFrames > 0) {
+		const int idx = state.frameIdx, tot = state.totalFrames;
+		const int curSec = static_cast<int>(idx / state.videoFps);
+		const int totSec = static_cast<int>(tot / state.videoFps);
+		const QString timeText = QString("%1:%2 / %3:%4")
+			.arg(curSec / 60, 2, 10, QLatin1Char('0')).arg(curSec % 60, 2, 10, QLatin1Char('0'))
+			.arg(totSec / 60, 2, 10, QLatin1Char('0')).arg(totSec % 60, 2, 10, QLatin1Char('0'));
+		QMetaObject::invokeMethod(progress, [progress, idx, tot, timeLabel, timeText]() {
+			progress->setValue(static_cast<int>(1000.0 * idx / tot));
+			timeLabel->setText(timeText);
+			}, Qt::QueuedConnection);
+	}
+
+	//目标预览
+	if (r.state != 0 && r.rect.w > 0 && r.rect.h > 0) {
+		const int x = std::clamp(r.rect.x * state.ds, 0, frame.cols - 1);
+		const int y = std::clamp(r.rect.y * state.ds, 0, frame.rows - 1);
+		const int w = std::min(r.rect.w * state.ds, frame.cols - x);
+		const int h = std::min(r.rect.h * state.ds, frame.rows - y);
+		if (w > 0 && h > 0) {
+			const QImage crop = matToQImage(frame(cv::Rect(x, y, w, h)));
+			QMetaObject::invokeMethod(curPreview, [curPreview, crop]() {
+				curPreview->setPixmap(QPixmap::fromImage(crop)
+					.scaled(120, 100, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+				}, Qt::QueuedConnection);
+		}
+	}
+
+	//导出视频画框
+	if (state.recording && state.writer.isOpened()) {
+		cv::Mat out = frame.clone();
+		if (r.state != 0) {
+			const cv::Rect box(origRect.x, origRect.y, origRect.w, origRect.h);
+			const cv::Scalar color = (r.state == 1) ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 165, 255);
+			cv::rectangle(out, box, color, 2);
+		}
+		state.writer.write(out);
+	}
+
+
 	pushFrameToView(state, view, frame, r, ms, gen);
 }
 
 int main(int argc, char* argv[]) {
 	QApplication app(argc, argv);
 
+//主题配色
+	app.setStyleSheet(R"(
+QMainWindow,QWidget{background:#0b111c;color:#e8eef7;}
+QLabel{background:transparent;}
+QPushButton{background:#28374e;color:#e8eef7;border:none;border-radius:8px;padding:8px 16px;font-weight:600;}
+QPushButton:hover{background:#365070;}
+QPushButton#primary{background:#55e0be;color:#092823;}
+QPushButton#primary:hover{background:#81f4d7;}
+QPushButton:disabled{background:#232d3c;color:#8290a3;}
+QLabel#appTitle{font-size:22px;font-weight:700; color:#e8eef7;}
+QWidget#card{background:#121a28;border-radius:10px;}
+QSlider::groove:horizontal{height:5px;border-radius:2px;background:#384967;}
+QSlider::sub-page:horizontal{background:#55e0be;border-radius:2px;}
+QSlider::handle:horizontal{background:#ebfffc;width:13px;margin:-4px 0;border-radius:6px;}
+QProgressBar{border:none;background:#384967;border-radius:2px;}
+QProgressBar::chunk{background:#55e0be;border-radius:2px;}
+QStatusBar{background:#0b111c;color:#8fa3bf;}
+)");
+
 	WorkerState state;
 	state.pipeline.setDetector(&state.loggedDetector);
 	state.pipeline.setTracker(&state.tracker);
 
 	QMainWindow window;
-	window.setWindowTitle("TargetTracking");
-	window.resize(1040, 720);
-	ScreenView* view = new ScreenView(&window);
-	window.setCentralWidget(view);
+	window.setWindowTitle("程序设计团队项目：目标跟踪");
+	window.resize(1360, 820);
+	window.setMinimumSize(1100, 680);
+
+	QWidget* central = new QWidget(&window);
+	QVBoxLayout* root = new QVBoxLayout(central);
+	root->setContentsMargins(14, 10, 14, 10);
+	root->setSpacing(8);
+
+	//标题栏
+	QHBoxLayout* head = new QHBoxLayout();
+	QLabel* titleLabel = new QLabel("程序设计团队项目：目标跟踪");
+	titleLabel->setObjectName("appTitle");
+	head->addWidget(titleLabel);
+	head->addStretch(1);
+	QPushButton* btnImportVideo = new QPushButton("导入视频");
+	QPushButton* btnImportTempl = new QPushButton("导入模板图");
+	head->addWidget(btnImportVideo);
+	head->addWidget(btnImportTempl);
+	root->addLayout(head);
+
+	//导入素材
+	QLabel* infoLabel = new QLabel("请导入视频和目标模板图");
+	infoLabel->setStyleSheet("color:#8fa3bf; font-size:12px;");
+	root->addWidget(infoLabel);
+
+	//中心画面
+	QHBoxLayout* body = new QHBoxLayout();
+	body->setSpacing(10);
+
+	ScreenView* view = new ScreenView(central);
+	body->addWidget(view, 1);
 	connectSliderParams(view, state.params);
 
-	// [Lead fix] 构建顶部素材导入与播放控制工具栏
-	QToolBar* toolbar = new QToolBar("控制栏", &window);
-	toolbar->setMovable(false);
-	toolbar->setFloatable(false);
-	QPushButton* btnImportVideo = new QPushButton("导入视频", toolbar);
-	QPushButton* btnImportTempl = new QPushButton("导入模板", toolbar);
-	QPushButton* btnPause = new QPushButton("暂停", toolbar);
-	QPushButton* btnReplay = new QPushButton("重播", toolbar);
+	QWidget* side = new QWidget(central);
+	side->setFixedWidth(300);
+	QVBoxLayout* sideLay = new QVBoxLayout(side);
+	sideLay->setContentsMargins(0, 0, 0, 0);
+	sideLay->setSpacing(8);
+
+	//模板及当前目标
+	QLabel* refPreview = nullptr;
+	QLabel* curPreview = nullptr;
+	auto makePreview = [&](const QString& caption, QLabel*& imgOut) -> QWidget* {
+		QWidget* card = new QWidget(side);
+		card->setObjectName("card");
+		card->setFixedSize(140, 140);
+		QVBoxLayout* lay = new QVBoxLayout(card);
+		lay->setContentsMargins(6, 6, 6, 6);
+		lay->setSpacing(4);
+		QLabel* img = new QLabel("—", card);
+		img->setAlignment(Qt::AlignCenter);
+		img->setStyleSheet("background:#0b111c; border-radius:4px; color:#5a6b82;");
+		QLabel* cap = new QLabel(caption, card);
+		cap->setAlignment(Qt::AlignCenter);
+		cap->setStyleSheet("color:#9fb2cc; font-size:12px;");
+		lay->addWidget(img, 1);
+		lay->addWidget(cap);
+		imgOut = img;
+		return card;
+		};
+	QHBoxLayout* previewRow = new QHBoxLayout();
+	previewRow->setSpacing(8);
+	previewRow->addWidget(makePreview("参考模板", refPreview));
+	previewRow->addWidget(makePreview("当前目标", curPreview));
+	sideLay->addLayout(previewRow);
+
+	//跟踪参数
+	QLabel* paramTitle = new QLabel("跟踪参数");
+	paramTitle->setStyleSheet("color:#c7d4e6; font-weight:600;");
+	sideLay->addWidget(paramTitle);
+
+	auto makeParamRow = [&](const QString& name, int lo, int hi, int init, bool isFloat) -> QSlider* {
+		QHBoxLayout* top = new QHBoxLayout();
+		QLabel* nm = new QLabel(name);
+		nm->setStyleSheet("color:#9fb2cc;");
+		QLabel* val = new QLabel();
+		val->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		val->setStyleSheet("color:#e8eef7;");
+		top->addWidget(nm);
+		top->addStretch(1);
+		top->addWidget(val);
+
+		QSlider* sl = new QSlider(Qt::Horizontal);
+		sl->setRange(lo, hi);
+		sl->setValue(init);
+		auto setText = [val, isFloat](int v) {
+			val->setText(isFloat ? QString::number(v / 100.0, 'f', 2) : QString::number(v));
+			};
+		setText(init);
+		QObject::connect(sl, &QSlider::valueChanged, val, [setText](int v) { setText(v); });
+
+		QVBoxLayout* box = new QVBoxLayout();
+		box->setSpacing(2);
+		box->addLayout(top);
+		box->addWidget(sl);
+		sideLay->addLayout(box);
+		return sl;
+		};
+
+	QSlider* sNcc = makeParamRow("搜索阈值", 30, 90, 40, true);
+	QSlider* sLow = makeParamRow("跟踪低分", 30, 90, 40, true);
+	QSlider* sHigh = makeParamRow("跟踪高分", 30, 90, 60, true);
+	QSlider* sLost = makeParamRow("预测时长", 1, 30, 8, false);
+
+	QObject::connect(sNcc, &QSlider::valueChanged, view, [view](int v) { emit view->nccThresholdChanged(v / 100.0); });
+	QObject::connect(sLow, &QSlider::valueChanged, view, [view](int v) { emit view->trackLowChanged(v / 100.0); });
+	QObject::connect(sHigh, &QSlider::valueChanged, view, [view](int v) { emit view->trackHighChanged(v / 100.0); });
+	QObject::connect(sLost, &QSlider::valueChanged, view, [view](int v) { emit view->lostFramesChanged(v); });
+
+	QPushButton* btnDefaults = new QPushButton("恢复默认参数");
+	sideLay->addWidget(btnDefaults);
+	QObject::connect(btnDefaults, &QPushButton::clicked, &window, [=]() {
+		sNcc->setValue(40); sLow->setValue(40); sHigh->setValue(60); sLost->setValue(8);
+		});
+	sideLay->addStretch(1);
+
+	body->addWidget(side);
+	root->addLayout(body, 1);
+
+	//底部栏
+	QHBoxLayout* foot = new QHBoxLayout();
+	QPushButton* btnPause = new QPushButton("暂停");
+	btnPause->setObjectName("primary");
 	btnPause->setEnabled(false);
+	QPushButton* btnReplay = new QPushButton("重播");
 	btnReplay->setEnabled(false);
+	QPushButton* btnExport = new QPushButton("导出视频");
+	btnExport->setEnabled(false);
+	QProgressBar* progress = new QProgressBar();
+	progress->setRange(0, 1000);
+	progress->setTextVisible(false);
+	progress->setFixedHeight(6);
+	QLabel* timeLabel = new QLabel("00:00 / 00:00");
+	timeLabel->setStyleSheet("color:#9fb2cc;");
 
-	QLabel* thumbLabel = new QLabel("无模板", toolbar);
-	thumbLabel->setFixedSize(44, 44);
-	thumbLabel->setAlignment(Qt::AlignCenter);
-	thumbLabel->setStyleSheet("QLabel { border: 1px solid #666; background: #222; color: #aaa; font-size: 10px; }");
+	foot->addWidget(btnPause);
+	foot->addWidget(btnReplay);
+	foot->addWidget(btnExport);
+	foot->addWidget(progress, 1);
+	foot->addWidget(timeLabel);
+	root->addLayout(foot);
 
-	QLabel* infoLabel = new QLabel("待导入素材", toolbar);
-	infoLabel->setContentsMargins(8, 0, 8, 0);
-
-	toolbar->addWidget(btnImportVideo);
-	toolbar->addWidget(btnImportTempl);
-	toolbar->addSeparator();
-	toolbar->addWidget(btnPause);
-	toolbar->addWidget(btnReplay);
-	toolbar->addSeparator();
-	toolbar->addWidget(thumbLabel);
-	toolbar->addWidget(infoLabel);
-	window.addToolBar(Qt::TopToolBarArea, toolbar);
+	window.setCentralWidget(central);
 
 	QStatusBar* statusBar = window.statusBar();
 	statusBar->showMessage("待导入素材：请点击上方按钮导入视频与模板图");
@@ -431,8 +626,8 @@ int main(int argc, char* argv[]) {
 		}
 		workerTimer->start();
 	});
-	QObject::connect(workerTimer, &QTimer::timeout, workerCtx, [&state, view, workerTimer, btnPause, statusBar]() {
-		processOneFrame(state, view, workerTimer, btnPause, statusBar);
+	QObject::connect(workerTimer, &QTimer::timeout, workerCtx, [&state, view, workerTimer, btnPause, statusBar, curPreview, progress, timeLabel]() {
+		processOneFrame(state, view, workerTimer, btnPause, statusBar, curPreview, progress, timeLabel);
 	});
 
 	// [Lead fix] 线程安全停机：递增代次、请求中断、停止计时器并 wait() 等待后台线程彻底退出
@@ -445,34 +640,47 @@ int main(int argc, char* argv[]) {
 			workerThread.quit();
 		}, Qt::QueuedConnection);
 		workerThread.wait();
+		if (state.writer.isOpened())
+			state.writer.release();
+		state.recording = false;
+		if (state.writer.isOpened())
+			state.writer.release();
+		state.recording = false;
 	};
 	QObject::connect(&app, &QCoreApplication::aboutToQuit, stopWorker);
 
-	// [Lead fix] 刷新工具栏文件名提示与模板缩略图预览
-	auto updateAssetUi = [&state, thumbLabel, infoLabel, btnPause, btnReplay]() {
-		const QString vName = state.hasVideo ? QFileInfo(state.videoPath).fileName() : "未导入";
-		const QString tName = state.hasTemplate ? QFileInfo(state.templatePath).fileName() : "未导入";
+	//界面状态
+	auto updateAssetUi = [&state, infoLabel, btnPause, btnExport, btnReplay, refPreview, curPreview]() {
+		const QString vName = state.hasVideo ? QFileInfo(state.videoPath).fileName() : "未导入视频";
+		const QString tName = state.hasTemplate ? QFileInfo(state.templatePath).fileName() : "未导入模板";
+
 		if (state.hasTemplate && !state.templateMat.empty()) {
-			const QPixmap pix = QPixmap::fromImage(matToQImage(state.templateMat))
-				.scaled(42, 42, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-			thumbLabel->setPixmap(pix);
-			thumbLabel->setToolTip(QString("%1 (%2x%3)")
+			refPreview->setPixmap(QPixmap::fromImage(matToQImage(state.templateMat))
+				.scaled(120, 100, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+			refPreview->setToolTip(QString("%1 (%2x%3)")
 				.arg(state.templatePath).arg(state.templateMat.cols).arg(state.templateMat.rows));
-		} else {
-			thumbLabel->setPixmap(QPixmap());
-			thumbLabel->setText("无模板");
-			thumbLabel->setToolTip("");
 		}
-		const QString dsText = (state.hasVideo && state.hasTemplate) ? QString(" | DS=%1").arg(state.ds) : "";
-		infoLabel->setText(QString("视频: %1  |  模板: %2%3").arg(vName, tName, dsText));
+		else {
+			refPreview->setPixmap(QPixmap());
+			refPreview->setText("—");
+			refPreview->setToolTip("");
+		}
+		curPreview->setPixmap(QPixmap());
+		curPreview->setText("—");
+
+		const QString res = (state.videoW > 0 && state.videoH > 0)
+			? QString("%1 × %2").arg(state.videoW).arg(state.videoH) : "—";
+		infoLabel->setText(QString("%1   /   %2   /   %3").arg(vName, tName, res));
 		infoLabel->setToolTip(QString("视频: %1\n模板: %2").arg(state.videoPath, state.templatePath));
+
 		const bool ready = state.hasVideo && state.hasTemplate;
 		btnReplay->setEnabled(ready);
+		btnExport->setEnabled(ready);
 		if (!ready) {
 			btnPause->setText("暂停");
 			btnPause->setEnabled(false);
 		}
-	};
+		};
 
 	// [Lead fix] 热切换或重播时完整重置 VideoCapture、Detector、DCF、StubTracker 与自适应 DS，并从第 0 帧重启
 	auto restartSession = [&](bool showErrorDialog) -> bool {
@@ -497,8 +705,28 @@ int main(int argc, char* argv[]) {
 		state.videoW = static_cast<int>(state.cap.get(cv::CAP_PROP_FRAME_WIDTH));
 		state.videoH = static_cast<int>(state.cap.get(cv::CAP_PROP_FRAME_HEIGHT));
 		state.ds = tt::computeAdaptiveDs(state.videoW, state.templateMat.cols, state.templateMat.rows);
+		state.totalFrames = static_cast<int>(state.cap.get(cv::CAP_PROP_FRAME_COUNT));
+		state.videoFps = state.cap.get(cv::CAP_PROP_FPS);
+		if (!(state.videoFps > 1.0 && state.videoFps < 120.0))
+			state.videoFps = 25.0;
 		qDebug().noquote() << QString("[Init] video=%1x%2 template=%3x%4 ds=%5")
 			.arg(state.videoW).arg(state.videoH).arg(state.templateMat.cols).arg(state.templateMat.rows).arg(state.ds);
+		if (state.recordRequested) {
+			const QString ext = QFileInfo(state.exportPath).suffix().toLower();
+			const int fourcc = (ext == "avi")
+				? cv::VideoWriter::fourcc('M', 'J', 'P', 'G')
+				: cv::VideoWriter::fourcc('m', 'p', '4', 'v');
+			if (state.writer.open(state.tempExportPath.toLocal8Bit().toStdString(),
+				fourcc, state.videoFps, cv::Size(state.videoW, state.videoH))) {
+				state.recording = true;
+				statusBar->showMessage(QString("正在从头播放并录制 → %1").arg(state.exportPath));
+			}
+			else {
+				state.recording = false;
+				QMessageBox::warning(&window, "导出失败", "无法创建输出视频，请检查编码支持");
+			}
+			state.recordRequested = false;
+		}
 
 		// 重置检测器、DCF 内核、模板与彩色软色度参考（不对局部裁切模板做暗光提亮，避免深色物体模板失真）
 		state.detector.resetDcf();
@@ -524,8 +752,13 @@ int main(int argc, char* argv[]) {
 		updateAssetUi();
 		btnPause->setText("暂停");
 		btnPause->setEnabled(true);
-		statusBar->showMessage(QString("跟踪运行中 | 视频 %1x%2 | 模板 %3x%4 | DS=%5")
-			.arg(state.videoW).arg(state.videoH).arg(state.templateMat.cols).arg(state.templateMat.rows).arg(state.ds));
+		if (state.recording) {
+			statusBar->showMessage(QString("正在导出：从头播放并录制 → %1").arg(state.exportPath));
+		}
+		else {
+			statusBar->showMessage(QString("跟踪运行中 | 视频 %1x%2 | 模板 %3x%4")
+				.arg(state.videoW).arg(state.videoH).arg(state.templateMat.cols).arg(state.templateMat.rows));
+		}
 		workerThread.start();
 		return true;
 	};
@@ -597,6 +830,20 @@ int main(int argc, char* argv[]) {
 		btnPause->setText(nextPaused ? "继续" : "暂停");
 		statusBar->showMessage(nextPaused ? "已暂停（点击“继续”恢复）" : "跟踪运行中");
 	});
+	QObject::connect(btnExport, &QPushButton::clicked, &window, [&]() {
+		if (!(state.hasVideo && state.hasTemplate)) return;
+		const QString chosen = QFileDialog::getSaveFileName(
+			&window, "导出视频",
+			QDir(lastDialogDir).filePath("output.mp4"),
+			"MP4 视频 (*.mp4);;AVI 视频 (*.avi)");
+		if (chosen.isEmpty()) return;
+
+		state.exportPath = QDir::cleanPath(chosen);
+		const QString ext = QFileInfo(state.exportPath).suffix().toLower();
+		state.tempExportPath = QDir::temp().filePath("tt_export_tmp." + ext);
+		state.recordRequested = true;
+		if (!restartSession(true)) state.recordRequested = false;
+		});
 	QObject::connect(btnReplay, &QPushButton::clicked, &window, [&]() {
 		if (state.hasVideo && state.hasTemplate) {
 			restartSession(true);
